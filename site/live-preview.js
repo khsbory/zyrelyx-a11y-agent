@@ -3,6 +3,10 @@ export async function previewResult(evidence, fetcher=globalThis.fetch) {
   const payload=await response.json();
   if(response.ok && ['LIVE_HYPOTHESES_ONLY','REPLAY'].includes(payload.mode) && Array.isArray(payload.hypotheses) && Array.isArray(payload.steps)) return {...payload,verified:false};
   if(![429,503].includes(response.status)) return {mode:'UNAVAILABLE',code:payload.code??'REQUEST_FAILED',verified:false};
+  return loadRecording(payload,fetcher);
+}
+
+async function loadRecording(payload,fetcher) {
   const saved=await fetcher('/live-repair-recording.json',{cache:'no-store',signal:AbortSignal.timeout(5000)});
   if(!saved.ok) return {mode:'UNAVAILABLE',code:payload.code??'RECORDING_UNAVAILABLE',verified:false};
   const recording=await saved.json();
@@ -28,14 +32,15 @@ const modalSteps=[
   {key:'Enter',target:'close-dialog',focus:'open-dialog',hidden:true},
 ];
 
-async function requestProposal(input,signal) {
+export async function requestProposal(input,signal,fetcher=globalThis.fetch) {
   const body=JSON.stringify(input);
   if(!input.evidence || typeof input.evidence!=='object' || encoder.encode(body).length>8000) throw new Error('BOUNDED_REPAIR_EVIDENCE_REQUIRED');
-  const response=await fetch('/api/repair',{
+  const response=await fetcher('/api/repair',{
     method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},body,
     signal:AbortSignal.any([signal,AbortSignal.timeout(28000)]),
   });
   const packet=await response.json();
+  if(response.status===429 && packet?.code==='MODEL_BUDGET_EXHAUSTED') return loadRecording(packet,fetcher);
   if(!response.ok || packet?.mode!=='LIVE_REPAIR_PROPOSAL' || !packet.budget || typeof packet.budget!=='object' ||
      !packet.proposal || Object.keys(packet.proposal).join()!=='recipe' || !input.candidates.includes(packet.proposal.recipe)) {
     throw new Error('REPAIR_PROPOSAL_UNAVAILABLE');
@@ -190,6 +195,13 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
       phase(s,'request','Requesting a bounded live repair proposal for the confirmed finding.');
       const response=await requestProposal({kind:s.kind,candidates,evidence:local.evidence},s.abort.signal);
       if(!selected(s))return;
+      if(response.mode==='REPLAY') {
+        s.result={mode:'REPLAY',recorded:response,currentFixtureVerified:false,verified:false,taskRecovered:false};
+        display(s);
+        phase(s,'replay','REPLAY — repair quota reached. Nothing was verified on this fixture.',reset);
+        return;
+      }
+      if(response.mode==='UNAVAILABLE')return fail(s,'Repair quota reached and replay unavailable. No edit was applied.');
       s.response=response;
       s.edit=s.helper.prepareRepair(s.doc,s.kind,response.proposal);
       diff.textContent=showDiff(s.edit.diff);

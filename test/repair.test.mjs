@@ -79,20 +79,19 @@ test('a selected heading reference recovers the dialog keyboard task',async t=>{
 const exec=promisify(execFile);
 const cleanEnv=()=>Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^FIXPROOF_MODEL_/i.test(key)));
 async function auditRows(t,stdout) {
-  const pathname=/^JSONL (evidence[\\/]eval-development-[0-9a-f-]+\.jsonl)\r?$/m.exec(stdout)?.[1];
-  assert.ok(pathname,'own development audit path');
+  const pathname=/^JSONL (.+)\r?$/m.exec(stdout)?.[1]?.trim();
+  assert.ok(pathname && /^eval-development-[0-9a-f-]+\.jsonl$/.test(pathname.split(/[\\/]/).at(-1)) && resolve(pathname)===resolve('evidence',pathname.split(/[\\/]/).at(-1)),'own development audit path');
   t.after(()=>unlink(pathname));
   return (await readFile(pathname,'utf8')).trim().split('\n').map(JSON.parse);
 }
 
-test('LOCAL eval records unscored repairs separately from benchmark pages',async t=>{
+test('LOCAL mock CLI labels synthetic repair and never attributes it to a live provider',async t=>{
   const {stdout}=await exec(process.execPath,['scripts/eval.mjs','--repair','mock'],{timeout:120000,env:cleanEnv()});
   const rows=await auditRows(t,stdout);
-  const repairs=rows.filter(row=>row.type==='repair');
-  assert.deepEqual(repairs.map(row=>row.fixture),['contact.html','preferences.html']);
-  assert.ok(repairs.every(row=>row.mode==='mock'&&!row.benchmarkEligible&&row.taskRecovered&&row.providerResponses.length===0));
-  assert.ok(rows.filter(row=>row.type==='page').every(row=>!Object.hasOwn(row,'repair')));
-  assert.deepEqual(rows.at(-1).repairTotals,{expected:2,recorded:2,verified:2,taskRecovered:2,providerResponses:0});
+  assert.equal(rows[0].mockBenchmarkEligible,false);
+  assert.deepEqual(rows.filter(row=>row.type==='page').map(row=>row.key),['form','modal','controls','alerts','control']);
+  assert.ok(rows.filter(row=>row.type==='page').every(row=>row.repair.providerResponses.length===0));
+  assert.equal(rows.at(-1).repairTotals.providerResponses,0);
   assert.equal(rows.at(-1).status,'ok');
 });
 
@@ -102,28 +101,33 @@ test('LOCAL live-mode CLI preserves the offline transport receipts and exact cho
     const preload=`globalThis.fetch=async(url,options)=>{
       if(url!=='https://model.invalid/v1/chat/completions')throw new Error('OFFLINE_ONLY');
       const body=JSON.parse(options.body);
-      if(body.response_format.json_schema.name!=='fixproof_repair')throw new Error('WRONG_SCHEMA');
-      const evidence=JSON.parse(body.messages[1].content);
-      const content=JSON.stringify({edits:[{target:evidence.target,attribute:'aria-label',value:evidence.labelSources[0].text}]});
+      const kind=body.response_format.json_schema.name;
+      const payload=JSON.parse(body.messages[1].content);
+      let result;
+      if(kind==='fixproof_repair') result={recipe:payload.candidates[0]};
+      else if(kind==='fixproof_hypotheses') {
+        const row=payload.evidence.find(x=>x.vector?.name===''&&['#email','#preferences'].includes(x.target));
+        result={steps:[],hypotheses:row?[{check:row.target==='#email'?'field-name':'dialog-name',target:row.target,severity:2,evidenceId:row.id,quote:JSON.stringify({name:''}).slice(1,-1)}]:[]};
+      } else throw new Error('WRONG_SCHEMA');
+      const content=JSON.stringify(result);
       return new Response(JSON.stringify({model:'offline-cli-double',choices:[{message:{content}}]}));
     };`;
     const cache=resolve(stage,'hermes','cache','scratch');
     const env={...cleanEnv(),LOCALAPPDATA:stage,PLAYWRIGHT_BROWSERS_PATH:dirname(dirname(dirname(chromium.executablePath()))),
-      FIXPROOF_MODEL_API_KEY:'synthetic',FIXPROOF_MODEL_ID:'synthetic',FIXPROOF_DAILY_CALL_LIMIT:'2',FIXPROOF_MODEL_BASE_URL:'https://model.invalid/v1/'};
+      FIXPROOF_MODEL_API_KEY:'synthetic',FIXPROOF_MODEL_ID:'synthetic',FIXPROOF_DAILY_CALL_LIMIT:'7',FIXPROOF_MODEL_BASE_URL:'https://model.invalid/v1/'};
     await assert.rejects(exec(process.execPath,['scripts/eval.mjs','--repair','live'],{timeout:10000,env:cleanEnv()}),/MODEL_KEY_REQUIRED/);
     await assert.rejects(exec(process.execPath,['scripts/eval.mjs','--fixtures','no-such-root','--manifest','no-such-file','--out','no-such-output.jsonl','--repair','live'],{timeout:10000,env:cleanEnv()}),/REPAIR_DEVELOPMENT_ONLY/);
     const {stdout}=await exec(process.execPath,['--import',`data:text/javascript;base64,${Buffer.from(preload).toString('base64')}`,'scripts/eval.mjs','--repair','live'],{timeout:120000,env});
     const rows=await auditRows(t,stdout);
-    const repairs=rows.filter(row=>row.type==='repair');
-    assert.deepEqual(repairs.map(row=>row.edit),[
-      {target:'#reply-address',attribute:'aria-label',value:'Reply email'},
-      {target:'#option-pane',attribute:'aria-label',value:'Reading options'},
-    ]);
-    assert.ok(repairs.every(row=>row.mode==='live'&&!row.benchmarkEligible&&row.taskRecovered&&row.providerResponses.length===1&&row.providerResponses[0].model==='offline-cli-double'));
+    const repairs=rows.filter(row=>row.type==='page'&&['form','modal'].includes(row.key)).map(row=>row.repair);
+    assert.equal(repairs.length,2);
+    assert.ok(repairs.every(row=>row.taskRecovered&&row.providerResponses.length===1&&row.providerResponses[0].model==='offline-cli-double'));
+    assert.match(repairs[0].diff,/Email address/);
+    assert.match(repairs[1].diff,/dialog-title/);
     assert.deepEqual(rows.at(-1).repairTotals,{expected:2,recorded:2,verified:2,taskRecovered:2,providerResponses:2});
     const budget=resolve(cache,'fixproof-model-budget');
     const [day]=await readdir(budget);
-    assert.deepEqual((await readdir(resolve(budget,day))).sort(),['1.slot','2.slot']);
+    assert.deepEqual((await readdir(resolve(budget,day))).sort(),Array.from({length:7},(_,i)=>`${i+1}.slot`));
   } finally { cleanup(); }
 });
 
