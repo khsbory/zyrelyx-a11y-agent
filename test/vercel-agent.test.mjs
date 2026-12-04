@@ -29,10 +29,11 @@ async function invoke(handler, { ip = '192.0.2.1', headers = {}, raw = body, met
 }
 
 test('tokenless handler charges one two-key reservation before returning only unverified live hypotheses', async () => {
-  const seen = localTransport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis(1) : model());
+  const seen = localTransport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis([1, 11, 12, 3, 4]) : model());
   const out = await invoke(makeHandler({ env, fetcher: seen.fetcher }));
   assert.equal(out.code, 200);
-  assert.deepEqual(out.payload, { mode: 'LIVE_HYPOTHESES_ONLY', ...output, verified: false });
+  assert.deepEqual(out.payload, { mode: 'LIVE_HYPOTHESES_ONLY', ...output, verified: false,
+    budget: [{ globalBefore: 11, globalAfter: 12, ipBefore: 3, ipAfter: 4 }] });
   assert.equal(out.headers['Cache-Control'], 'no-store');
   assert.equal(seen.calls.length, 2);
   const [budget, provider] = seen.calls;
@@ -110,7 +111,7 @@ test('canonical IPv6 and IPv4 mapped aliases share keys; spoofable headers do no
 test('whole config pairs are recognized; invalid config never calls storage or model', async () => {
   const { FIXPROOF_BUDGET_REDIS_URL: url, FIXPROOF_BUDGET_REDIS_TOKEN: token, ...minimal } = env;
   for (const prefix of ['UPSTASH_REDIS_REST', 'KV_REST_API']) {
-    const seen = localTransport(c => c.url === url ? redis(1) : model());
+    const seen = localTransport(c => c.url === url ? redis([1, 0, 1, 0, 1]) : model());
     const variables = { ...minimal, [`${prefix}_URL`]: url, [`${prefix}_TOKEN`]: token, FIXPROOF_DAILY_CALL_LIMIT: '99' };
     assert.equal((await invoke(makeHandler({ env: variables, fetcher: seen.fetcher }))).code, 200);
     assert.deepEqual(seen.calls[0].data.slice(5, 7), [60, 5]);
@@ -133,6 +134,9 @@ test('ambiguous or denied reservations never reach the model', async () => {
   for (const [respond, status, code] of [
     [() => redis(0), 429, 'MODEL_BUDGET_EXHAUSTED'], [() => redis(2), 429, 'MODEL_BUDGET_EXHAUSTED'],
     [() => redis(3), 503, 'MODEL_BUDGET_UNAVAILABLE'], [() => redis('1'), 503, 'MODEL_BUDGET_UNAVAILABLE'],
+    ...[1, [1, 0, 1, 0], [1, 0, 2, 0, 1], [1, 60, 61, 0, 1], [1, 59, 60, 5, 6],
+      [1, '1', 2, 0, 1], [1, 0, 1, 1, 2], [1, 0, 1, -1, 0], [0, 0, 1, 0, 1],
+    ].map(result => [() => redis(result), 503, 'MODEL_BUDGET_UNAVAILABLE']),
     [() => ({ok: false}), 503, 'MODEL_BUDGET_UNAVAILABLE'],
     [() => ({ok: true, json: async () => ({result: 1, error: 'redis-secret'})}), 503, 'MODEL_BUDGET_UNAVAILABLE'],
     [() => { throw new Error('private-url'); }, 503, 'MODEL_BUDGET_UNAVAILABLE'],
@@ -146,11 +150,23 @@ test('ambiguous or denied reservations never reach the model', async () => {
 
 test('a schema retry needs a fresh atomic reservation and stops on IP exhaustion', async () => {
   let reservations = 0;
-  const seen = localTransport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis(++reservations === 1 ? 1 : 2) : model({ malformed: true }));
+  const seen = localTransport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis(++reservations === 1 ? [1, 4, 5, 4, 5] : 2) : model({ malformed: true }));
   const out = await invoke(makeHandler({env, fetcher: seen.fetcher}));
   assert.deepEqual([out.code, out.payload], [429, { code: 'MODEL_BUDGET_EXHAUSTED' }]);
   assert.deepEqual(seen.calls.map(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? 'budget' : 'model'), ['budget', 'model', 'budget']);
   assert.equal(seen.calls[0].data[4], seen.calls[2].data[4]);
+});
+
+test('a successful hypothesis retry returns both atomic receipts in dispatch order', async () => {
+  const replies = [redis([1, 8, 9, 1, 2]), model({ malformed: true }), redis([1, 13, 14, 2, 3]), model()];
+  const seen = localTransport(() => replies.shift());
+  const out = await invoke(makeHandler({env, fetcher: seen.fetcher}));
+  assert.equal(out.code, 200);
+  assert.deepEqual(out.payload.budget, [
+    { globalBefore: 8, globalAfter: 9, ipBefore: 1, ipAfter: 2 },
+    { globalBefore: 13, globalAfter: 14, ipBefore: 2, ipAfter: 3 },
+  ]);
+  assert.deepEqual(seen.calls.map(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? 'budget' : 'model'), ['budget', 'model', 'budget', 'model']);
 });
 
 test('parallel requests across handlers share one admission gate per model attempt', async () => {
@@ -167,7 +183,7 @@ test('parallel requests across handlers share one admission gate per model attem
     if (client >= maxIP) return redis(2);
     counters.set(global, total + 1);
     counters.set(ip, client + 1);
-    return redis(1);
+    return redis([1, total, total + 1, client, client + 1]);
   });
   const makeShared = () => makeHandler({env, fetcher: seen.fetcher, now: () => Date.parse('2026-01-01')});
   const handlers = [makeShared(), makeShared()];

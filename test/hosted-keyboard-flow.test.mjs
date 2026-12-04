@@ -1,0 +1,206 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {chromium} from 'playwright';
+import {serve} from '../scripts/local.mjs';
+import {getEvidence} from '../agent/core.mjs';
+import {parseRepairRequest} from '../agent/repair-transport.mjs';
+
+const hypothesis = (check,target) => ({check,target,severity:2,evidenceId:'S1',quote:'"name":""'});
+const hostedHeaders=Object.fromEntries(JSON.parse(await readFile(new URL('../vercel.json',import.meta.url),'utf8'))
+  .headers.find(row=>row.source==='/(.*)').headers.map(({key,value})=>[key.toLowerCase(),value]));
+
+async function setup(t, {hypotheses=[],recipe='form-name-validation',mode='LIVE_HYPOTHESES_ONLY',onHypothesize}={}) {
+  const server=await serve();
+  const browser=await chromium.launch().catch(async error=>{await server.close(); throw error;});
+  t.after(async()=>{await browser.close(); await server.close();});
+  const page=await browser.newPage();
+  const calls=[];
+  await page.route('**/*',async route=>{
+    const url=new URL(route.request().url());
+    if(url.origin!==new URL(server.url).origin)return route.abort();
+    if(!url.pathname.startsWith('/api/')) {
+      if(route.request().resourceType()!=='document')return route.continue();
+      const response=await route.fetch({maxRedirects:0});
+      return route.fulfill({response,headers:{...response.headers(),...hostedHeaders}});
+    }
+    assert.equal(route.request().method(),'POST');
+    calls.push({path:url.pathname,body:route.request().postDataJSON()});
+    if(url.pathname==='/api/hypothesize') {await onHypothesize?.(page); return route.fulfill({json:{mode,hypotheses,steps:[],verified:true}});}
+    assert.equal(url.pathname,'/api/repair');
+    parseRepairRequest(calls.at(-1).body);
+    return route.fulfill({json:{mode:'LIVE_REPAIR_PROPOSAL',proposal:{recipe},budget:[{globalBefore:1,globalAfter:2,ipBefore:1,ipAfter:2}],verified:true,taskRecovered:true}});
+  });
+  await page.goto(server.url);
+  const press=async name=>{
+    const button=page.getByRole('button',{name,exact:true});
+    await button.waitFor({timeout:3000});
+    await button.focus(); await page.keyboard.press('Enter');
+  };
+  const status=pattern=>page.getByRole('status').filter({hasText:pattern}).waitFor({timeout:5000});
+  const frame=page.frameLocator('#fixture');
+  return {page,frame,calls,press,status};
+}
+
+async function startForm(flow) {
+  const {frame,press,page,status}=flow;
+  await status('Fixture ready.');
+  await press('Start live keyboard repair');
+  await press('Start baseline keyboard check');
+  assert.equal(await frame.locator('#email').evaluate(el=>el.ownerDocument.activeElement===el),true);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+}
+
+const result = async page => JSON.parse(await page.locator('#results').textContent());
+
+test('hosted form confirms exact live findings, presents a diff, and verifies trusted correction only after Apply',async t=>{
+  const flow=await setup(t,{hypotheses:[hypothesis('field-name','#email'),hypothesis('error-focus','#email'),hypothesis('field-name','#send')]});
+  const {page,press,frame,calls,status}=flow;
+  await startForm(flow);
+  await status(/Review the repair diff/);
+  assert.deepEqual(calls.map(x=>x.path),['/api/hypothesize','/api/repair']);
+  assert.deepEqual(Object.keys(calls[0].body).sort(),['initial','observations']);
+  assert.equal(calls[0].body.observations[0].formMode,'invalid');
+  assert.deepEqual(Object.keys(calls[1].body).sort(),['candidates','evidence','kind']);
+  assert.equal(calls[1].body.kind,'form');
+  assert.deepEqual(calls[1].body.candidates,['form-name-validation']);
+  assert.ok(calls[1].body.evidence && JSON.stringify(calls[1].body.evidence).length<8000);
+  const before=await result(page);
+  assert.equal(before.verified,false);
+  assert.equal(before.taskRecovered,false);
+  assert.ok(before.confirmedFindings.some(x=>x.check==='field-name' && x.target==='#email'));
+  assert.ok(before.confirmedFindings.every(x=>x.target==='#email'));
+  assert.ok(await page.locator('#repair-diff').textContent());
+  assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal(await page.locator('#repair-diff-heading').evaluate(el=>document.activeElement===el),true);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.locator('#apply-proposal').evaluate(el=>document.activeElement===el),true);
+  await page.keyboard.press('Enter');
+  await press('Start repaired keyboard check');
+  await frame.locator('#email').evaluate(input=>input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true})));
+  assert.equal((await result(page)).taskRecovered,false);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/correct the address/i);
+  assert.equal(await frame.locator('#email').getAttribute('aria-invalid'),'true');
+  assert.equal((await result(page)).verified,false);
+  await page.keyboard.insertText('test@example.invalid');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/Verified.*task recovered/i);
+  assert.equal((await result(page)).verified,true);
+  assert.equal((await result(page)).taskRecovered,true);
+  await press('Reset live repair');
+  await status('Fixture ready.');
+  assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal(await page.locator('#results').textContent(),'');
+});
+
+test('hosted modal reopens by keyboard, verifies both Tab wraps, and returns focus',async t=>{
+  const {page,press,frame,calls,status}=await setup(t,{recipe:'modal-name-focus',hypotheses:[hypothesis('dialog-name','#preferences')]});
+  await status('Fixture ready.');
+  await page.getByLabel('Synthetic fixture').selectOption('modal');
+  await press('Load fixture');
+  await status('Fixture ready.');
+  await press('Start live keyboard repair');
+  await press('Start baseline keyboard check');
+  await page.keyboard.press('Enter');
+  await status(/Review the repair diff/);
+  const observation=getEvidence(calls[0].body).find(row=>row.action==='Enter');
+  assert.equal(observation?.dialog?.target,'#preferences','the live model input must identify the opened dialog');
+  assert.equal(observation.focus.after,'#open-dialog');
+  assert.equal(calls[1].body.kind,'modal');
+  assert.deepEqual(calls[1].body.candidates,['modal-name-focus']);
+  assert.deepEqual((await result(page)).confirmedFindings,[{check:'dialog-name',target:'#preferences'}]);
+  assert.equal(await frame.getByRole('dialog',{name:'Preferences'}).count(),0);
+  await press('Apply proposed repair');
+  await press('Start repaired keyboard check');
+  assert.equal(await frame.getByRole('dialog',{name:'Preferences'}).count(),1);
+  await status(/press Escape/i);
+  await page.keyboard.press('Escape');
+  await status(/press Enter to open/i);
+  await page.keyboard.press('Enter');
+  await status(/Shift\+Tab/i);
+  const focus=id=>frame.locator(`#${id}`).evaluate(el=>el.ownerDocument.activeElement===el);
+  assert.equal(await focus('first-dialog'),true);
+  await page.keyboard.press('Shift+Tab');
+  await status(/forward wrap/i);
+  assert.equal(await focus('close-dialog'),true);
+  await page.keyboard.press('Tab');
+  await status(/now close/i);
+  assert.equal(await focus('first-dialog'),true);
+  assert.equal((await result(page)).taskRecovered,false);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/Verified.*task recovered/i);
+  const repaired=await result(page);
+  assert.equal(repaired.verified,true);
+  assert.equal(repaired.taskRecovered,true);
+  assert.deepEqual(repaired.proof.verifiedPairs.map(x=>x.check).sort(),['dialog-entry','dialog-name','dialog-return','dialog-trap']);
+  assert.equal(await focus('open-dialog'),true,'retain the repaired dialog’s keyboard return focus');
+});
+
+test('live hypotheses cannot authorize repair when the freshly checked target no longer matches',async t=>{
+  const flow=await setup(t,{hypotheses:[hypothesis('field-name','#email'),hypothesis('field-name','#send')],onHypothesize:async page=>{
+    await page.frameLocator('#fixture').locator('#email').evaluate(el=>el.setAttribute('aria-label','Email address'));
+  }});
+  await startForm(flow);
+  await flow.status(/No live hypothesis matched/);
+  assert.deepEqual(flow.calls.map(c=>c.path),['/api/hypothesize']);
+  assert.deepEqual((await result(flow.page)).confirmedFindings,[]);
+  assert.equal(await flow.page.getByRole('button',{name:'Apply proposed repair'}).count(),0);
+});
+
+test('a replay never requests a live repair or verifies the current fixture',async t=>{
+  const flow=await setup(t,{mode:'REPLAY',hypotheses:[hypothesis('field-name','#email')]});
+  await startForm(flow);
+  await flow.status(/REPLAY.*Nothing was verified/);
+  assert.deepEqual(flow.calls.map(c=>c.path),['/api/hypothesize']);
+  const payload=await result(flow.page);
+  assert.equal(payload.mode,'REPLAY');
+  assert.equal(payload.currentFixtureVerified,false);
+  assert.equal(payload.verified,false);
+  assert.equal(payload.taskRecovered,false);
+  assert.equal(await flow.frame.getByRole('textbox',{name:'Email address'}).count(),0);
+});
+
+test('an unexpected repair recipe is never offered for application',async t=>{
+  const flow=await setup(t,{recipe:'modal-name-focus',hypotheses:[hypothesis('field-name','#email')]});
+  await startForm(flow);
+  await flow.status(/No edit was applied/);
+  assert.equal(await flow.page.getByRole('button',{name:'Apply proposed repair'}).count(),0);
+  assert.equal(await flow.frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal((await result(flow.page)).verified,false);
+});
+
+test('Apply refuses a replacement of the reviewed DOM target',async t=>{
+  const flow=await setup(t,{hypotheses:[hypothesis('field-name','#email')]});
+  await startForm(flow);
+  await flow.status(/Review the repair diff/);
+  await flow.frame.locator('#email').evaluate(el=>el.replaceWith(el.cloneNode()));
+  await flow.press('Apply proposed repair');
+  await flow.status(/could not be applied|changed after review/);
+  assert.equal(await flow.frame.locator('label[for="email"]').count(),0);
+  assert.equal((await result(flow.page)).taskRecovered,false);
+});
+
+test('a failed repaired keyboard attempt rolls back and returns focus to reset',async t=>{
+  const flow=await setup(t,{hypotheses:[hypothesis('field-name','#email')]});
+  const {page,frame,press,status}=flow;
+  await startForm(flow);
+  await status(/Review the repair diff/);
+  await press('Apply proposed repair');
+  await press('Start repaired keyboard check');
+  await page.keyboard.insertText('test@example.invalid');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/repair was discarded/);
+  await frame.locator('#email').waitFor();
+  assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  const rejected=await result(page);
+  assert.equal(rejected.mode,'LIVE_REPAIR_NOT_VERIFIED');
+  assert.equal(rejected.verified,false);
+  assert.equal(rejected.taskRecovered,false);
+  assert.equal(await page.locator('#reset-live').evaluate(el=>document.activeElement===el),true);
+});

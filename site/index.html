@@ -5,6 +5,16 @@
 <label for="fixture-picker">Synthetic fixture</label><select id="fixture-picker"><option value="form">Contact form</option><option value="modal">Dialog flow</option><option value="controls">Interactive controls</option><option value="alerts">Announcements</option><option value="control">Clean control</option></select>
 <button id="load">Load fixture</button><button id="collect" disabled>Collect snapshot</button> <button id="repair" disabled>Run mock repair</button>
 <button id="live" disabled>Ask live model about this snapshot</button>
-<p>Live snapshot analysis suggests hypotheses only. A labeled replay shows separate, previously recorded local repair runs.</p>
-<p id="status" role="status">Loading contact form.</p><iframe title="Synthetic accessibility fixture" src="fixtures/form.html" id="fixture" width="640" height="380" style="max-width:100%"></iframe>
+<p>Live keyboard repair is available for the bundled form and dialog. It checks live hypotheses against this fixture, previews edits, and waits for your keyboard test. A labeled replay is a separate recording, not a new run.</p>
+<p id="status" role="status" aria-live="polite" aria-atomic="true">Loading contact form.</p>
+<section id="live-flow" aria-labelledby="live-heading" hidden>
+<h2 id="live-heading">Live keyboard repair</h2>
+<p id="live-instructions"></p>
+<div id="proposal-review" hidden><h3 id="repair-diff-heading" tabindex="-1" aria-describedby="repair-diff">Proposed changes</h3><pre id="repair-diff" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></div>
+<button id="start-baseline" aria-describedby="live-instructions" hidden>Start baseline keyboard check</button>
+<button id="apply-proposal" aria-describedby="live-instructions" hidden>Apply proposed repair</button>
+<button id="start-repaired" aria-describedby="live-instructions" hidden>Start repaired keyboard check</button>
+<button id="reset-live">Reset live repair</button>
+</section>
+<iframe title="Synthetic accessibility fixture" aria-describedby="live-instructions" src="fixtures/form.html" id="fixture" width="640" height="380" style="max-width:100%"></iframe>
 <section aria-labelledby="results-heading"><h2 id="results-heading">Results</h2><pre id="results" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section></main></body></html>

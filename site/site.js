@@ -1,6 +1,6 @@
 import {snapshotFixture} from './collector.js';
 import {runMockRepair} from './mock-repair.js';
-import {previewResult} from './live-preview.js';
+import {attachLiveFlow, previewResult, supportsLiveRepair} from './live-preview.js';
 const allowed=new Set(['form','modal','controls','alerts','control']);
 const iframe=document.querySelector('#fixture');
 const status=document.querySelector('#status');
@@ -9,14 +9,26 @@ const collect=document.querySelector('#collect');
 const repair=document.querySelector('#repair');
 const live=document.querySelector('#live');
 const results=document.querySelector('#results');
-let busy=false;
-function ready(){ collect.disabled=repair.disabled=live.disabled=busy; status.textContent='Fixture ready.'; }
+let kind='form', busy=false, frameReady=false;
+function sync() {
+  load.disabled=busy;
+  collect.disabled=repair.disabled=live.disabled=busy || !frameReady || flow.active;
+  live.textContent=supportsLiveRepair(kind)?'Start live keyboard repair':'Ask live model about this snapshot';
+}
+const flow=attachLiveFlow({iframe,status,results,live,sync});
+function ready(){
+  frameReady=iframe.contentDocument?.URL===iframe.src && !!iframe.contentDocument.querySelector('main');
+  flow.onLoad(iframe.contentDocument);
+  sync();
+  if(!busy && !flow.active)status.textContent=frameReady?'Fixture ready.':'Fixture unavailable.';
+}
 iframe.addEventListener('load',ready);
 if (iframe.contentDocument?.readyState==='complete' && iframe.contentDocument.querySelector('main')) ready();
 load.addEventListener('click',()=>{
   const selected=document.querySelector('#fixture-picker').value;
   if(!allowed.has(selected))return;
-  results.textContent=''; collect.disabled=repair.disabled=live.disabled=true; status.textContent='Loading fixture.';
+  flow.clear(); kind=selected; frameReady=false; sync();
+  results.textContent=''; status.textContent='Loading fixture.';
   iframe.src=`fixtures/${selected}.html`;
 });
 collect.addEventListener('click',async()=>{
@@ -38,6 +50,7 @@ repair.addEventListener('click',async()=>{
   finally {busy=load.disabled=collect.disabled=repair.disabled=live.disabled=false; repair.focus();}
 });
 live.addEventListener('click',async()=>{
+  if(supportsLiveRepair(kind)) {await flow.start(kind); return;}
   busy=load.disabled=collect.disabled=repair.disabled=live.disabled=true;
   status.textContent='Requesting live snapshot analysis.'; results.textContent='';
   try {

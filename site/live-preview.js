@@ -9,3 +9,297 @@ export async function previewResult(evidence, fetcher=globalThis.fetch) {
   if(recording.source!=='LOCAL_LIVE_SYNTHETIC' || !Array.isArray(recording.repairs) || !recording.repairs.length || recording.repairs.some(r=>r.providerResponse?.status!==200||r.verified!==true||r.taskRecovered!==true)) return {mode:'UNAVAILABLE',code:'RECORDING_INVALID',verified:false};
   return {mode:'REPLAY',code:payload.code??'MODEL_UNAVAILABLE',currentFixtureVerified:false,recording};
 }
+
+const recipes=new Map([['form','form-name-validation'],['modal','modal-name-focus']]);
+export const supportsLiveRepair=kind=>recipes.has(kind);
+const pair=({check,target})=>JSON.stringify([check,target]);
+const encoder=new TextEncoder();
+const showDiff=diff=>typeof diff==='string'?diff:JSON.stringify(diff,null,2);
+const baselineGuide={
+  form:'Baseline: leave the email empty, press Tab to Send, then Enter.',
+  modal:'Baseline: press Enter on Open preferences.',
+};
+const restartModal='Press Escape to close the baseline dialog before retesting.';
+const modalSteps=[
+  {key:'Escape',target:'first-dialog',focus:'open-dialog',hidden:true,next:'Now press Enter to open preferences.'},
+  {key:'Enter',target:'open-dialog',focus:'first-dialog',hidden:false,next:'Press Shift+Tab to check the backward wrap.'},
+  {key:'Tab',shift:true,target:'first-dialog',focus:'close-dialog',hidden:false,next:'Press Tab to check the forward wrap.'},
+  {key:'Tab',target:'close-dialog',focus:'first-dialog',hidden:false,next:'Now close the dialog: press Tab to Close preferences, then Enter.'},
+  {key:'Enter',target:'close-dialog',focus:'open-dialog',hidden:true},
+];
+
+async function requestProposal(input,signal) {
+  const body=JSON.stringify(input);
+  if(!input.evidence || typeof input.evidence!=='object' || encoder.encode(body).length>8000) throw new Error('BOUNDED_REPAIR_EVIDENCE_REQUIRED');
+  const response=await fetch('/api/repair',{
+    method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},body,
+    signal:AbortSignal.any([signal,AbortSignal.timeout(28000)]),
+  });
+  const packet=await response.json();
+  if(!response.ok || packet?.mode!=='LIVE_REPAIR_PROPOSAL' || !packet.budget || typeof packet.budget!=='object' ||
+     !packet.proposal || Object.keys(packet.proposal).join()!=='recipe' || !input.candidates.includes(packet.proposal.recipe)) {
+    throw new Error('REPAIR_PROPOSAL_UNAVAILABLE');
+  }
+  return {proposal:packet.proposal,budget:packet.budget};
+}
+
+export function attachLiveFlow({iframe,status,results,live,sync}) {
+  const ui=id=>document.getElementById(id);
+  const panel=ui('live-flow'), instructions=ui('live-instructions'), baseline=ui('start-baseline'),
+    review=ui('proposal-review'), diff=ui('repair-diff'), apply=ui('apply-proposal'),
+    retest=ui('start-repaired'), reset=ui('reset-live');
+  let session=null;
+  const isCurrent=s=>session===s && !s.abort.signal.aborted;
+  const selected=s=>isCurrent(s) && s.doc && s.doc===iframe.contentDocument;
+  function phase(s,name,message,focus) {
+    if(!isCurrent(s))return;
+    s.phase=name;
+    panel.hidden=false;
+    baseline.hidden=name!=='baseline-ready';
+    apply.hidden=name!=='review';
+    retest.hidden=name!=='retest-ready';
+    review.hidden=!(name==='review'||name==='retest-ready'||name==='retest'||name==='verified');
+    instructions.textContent=message;
+    status.textContent=message;
+    focus?.focus();
+  }
+  const display=s=>{if(isCurrent(s))results.textContent=JSON.stringify(s.result,null,2);};
+  function clear() {
+    const s=session;
+    session=null;
+    if(s) {
+      s.abort.abort();
+      s.stop?.();
+      try {s.edit?.rollback();} catch { /* navigation replaces the fixture */ }
+    }
+    panel.hidden=true;
+    diff.textContent='';
+    instructions.textContent='';
+  }
+  function reload(s) {
+    s.doc=null;
+    return new Promise((resolve,reject)=>{
+      const signal=AbortSignal.any([s.abort.signal,AbortSignal.timeout(10000)]);
+      iframe.addEventListener('load',()=>{
+        const doc=iframe.contentDocument;
+        if(doc?.URL===iframe.src && doc.querySelector('main'))resolve(doc);
+        else reject(new Error('FIXTURE_UNAVAILABLE'));
+      },{once:true,signal});
+      signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      iframe.src=iframe.src;
+    });
+  }
+  function fail(s,message) {
+    if(!isCurrent(s))return;
+    s.stop?.();
+    const edited=s.applied;
+    if(edited) {
+      try {s.edit.rollback();} catch { /* reload also removes edits */ }
+      s.applied=false;
+      void reload(s).catch(()=>{});
+    }
+    s.result={...s.result,verified:false,taskRecovered:false};
+    if(edited)s.result.mode='LIVE_REPAIR_NOT_VERIFIED';
+    display(s);
+    phase(s,'failed',message,reset);
+  }
+  const makeSession=kind=>({kind,abort:new AbortController(),result:{mode:'LIVE_KEYBOARD_REPAIR',verified:false,taskRecovered:false}});
+  async function start(kind) {
+    if(session || !supportsLiveRepair(kind))return;
+    const s=session=makeSession(kind);
+    sync(); results.textContent='';
+    phase(s,'loading','Loading a fresh fixture for the live keyboard check.',reset);
+    try {
+      const [doc,helper,collector]=await Promise.all([reload(s),import('./dev-repair.js'),import('./collector.js')]);
+      if(!isCurrent(s))return;
+      s.doc=doc; s.helper=helper; s.collector=collector;
+      s.initial=(await collector.snapshotFixture(doc)).elements;
+      if(!selected(s))return;
+      phase(s,'baseline-ready',baselineGuide[kind],baseline);
+    } catch {fail(s,'Live keyboard repair unavailable. Reset to try again.');}
+  }
+  function listen(s,onKey) {
+    s.stop?.();
+    const controller=new AbortController();
+    s.doc.addEventListener('keydown',event=>{
+      if(selected(s) && event.isTrusted && !event.repeat && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey)onKey(event);
+    },{capture:true,signal:controller.signal});
+    s.stop=()=>{controller.abort(); s.probe?.abort();};
+  }
+  const later=(s,callback)=>setTimeout(()=>{if(selected(s))callback();},0);
+  const activate=(event,id)=>event.target.id===id && event.key==='Enter' && !event.shiftKey;
+
+  baseline.addEventListener('click',()=>{
+    const s=session;
+    if(!s || s.phase!=='baseline-ready' || !selected(s))return;
+    const form=s.kind==='form', trigger=form?'send':'open-dialog';
+    const entry=s.doc.getElementById(form?'email':trigger);
+    if(!entry)return fail(s,'Baseline keyboard target unavailable. Reset and try again.');
+    phase(s,'baseline',baselineGuide[s.kind]);
+    listen(s,event=>{
+      if(s.probe || !activate(event,trigger))return;
+      try {
+        s.probe=s.collector.beginProbe(s.doc,`#${trigger}`);
+        later(s,()=>{
+          try {
+            const probe=s.probe.end();
+            s.stop();
+            void analyze(s,trigger,probe);
+          } catch {fail(s,'Baseline evidence could not be collected. Reset and try again.');}
+        });
+      } catch {fail(s,'Baseline evidence could not be collected. Reset and try again.');}
+    });
+    entry.focus();
+  });
+
+  async function analyze(s,trigger,probe) {
+    const form=s.kind==='form';
+    try {
+      const effect=s.doc.getElementById(form?'email-error':'preferences');
+      if(!effect || effect.hidden || !probe.evidence.changed || (form && s.doc.getElementById('email')?.validity.valid)) {
+        return fail(s,'Baseline issue was not reproduced. Reset and try again.');
+      }
+      const observed=s.helper.collectRepair(s.doc,s.kind);
+      const dialog=probe.dialog ?? (probe.openedDialog && s.collector.getDialogState(s.doc,probe.openedDialog));
+      const observation={target:`#${trigger}`,action:'Enter',formMode:form?'invalid':null,evidence:probe.evidence,dialog};
+      const modelEvidence={initial:s.initial,observations:[observation]};
+      if(encoder.encode(JSON.stringify(modelEvidence)).length>48000)throw new Error('EVIDENCE_TOO_LARGE');
+      phase(s,'hypotheses','Requesting live hypotheses from fresh keyboard evidence.',reset);
+      const packet=await previewResult(modelEvidence,(url,options)=>fetch(url,{
+        ...options,signal:AbortSignal.any([s.abort.signal,options.signal]),
+      }));
+      if(!selected(s))return;
+      if(packet.mode==='REPLAY') {
+        s.result={mode:'REPLAY',recorded:packet,currentFixtureVerified:false,verified:false,taskRecovered:false};
+        display(s);
+        return phase(s,'replay','REPLAY — saved results from a separate run. Nothing was verified or applied here.',reset);
+      }
+      if(packet.mode!=='LIVE_HYPOTHESES_ONLY')return fail(s,'Live hypotheses unavailable. No repair was requested.');
+      phase(s,'recheck','Independently rechecking live hypotheses against this fixture.');
+      s.result={...s.result,mode:packet.mode,hypotheses:packet.hypotheses,confirmedFindings:[]};
+      // The helper reads the current DOM again, independently of the model reply.
+      const local=s.helper.collectRepair(s.doc,s.kind);
+      const observedPairs=new Set([...observed.findings,...probe.findings].map(pair));
+      const proposedPairs=new Set(packet.hypotheses.filter(h=>typeof h?.check==='string' && typeof h.target==='string').map(pair));
+      const confirmed=local.findings.filter(f=>observedPairs.has(pair(f)) && proposedPairs.has(pair(f)))
+        .map(({check,target})=>({check,target}));
+      s.result.confirmedFindings=confirmed;
+      display(s);
+      const candidates=local.candidates.filter(recipe=>recipe===recipes.get(s.kind));
+      if(!confirmed.length || candidates.length!==1) return fail(s,'No live hypothesis matched a fresh repairable check and target. No repair was requested.');
+      phase(s,'request','Requesting a bounded live repair proposal for the confirmed finding.');
+      const response=await requestProposal({kind:s.kind,candidates,evidence:local.evidence},s.abort.signal);
+      if(!selected(s))return;
+      s.response=response;
+      s.edit=s.helper.prepareRepair(s.doc,s.kind,response.proposal);
+      diff.textContent=showDiff(s.edit.diff);
+      s.result={...s.result,mode:'LIVE_REPAIR_PROPOSAL',...response};
+      display(s);
+      phase(s,'review','Review the repair diff. No edit has been applied.',ui('repair-diff-heading'));
+    } catch {fail(s,'Live repair proposal unavailable. No edit was applied.');}
+  }
+
+  apply.addEventListener('click',()=>{
+    const s=session;
+    if(!s || s.phase!=='review' || !selected(s))return;
+    try {
+      const current=s.helper.collectRepair(s.doc,s.kind);
+      const stillPresent=new Set(current.findings.map(pair));
+      const currentEdit=s.helper.prepareRepair(s.doc,s.kind,s.response.proposal);
+      if(!current.candidates.includes(s.response.proposal.recipe) || !s.result.confirmedFindings.every(f=>stillPresent.has(pair(f))) ||
+         showDiff(currentEdit.diff)!==diff.textContent)return fail(s,'The fixture changed after review. No edit was applied; reset to try again.');
+      // Keep the reviewed edit: its apply() also checks original DOM node identity.
+      s.applied=true;
+      s.edit.apply();
+      phase(s,'retest-ready',s.kind==='form'?'Repair applied, not yet verified. Leave email empty, press Tab to Send, then Enter.':`Repair applied, not yet verified. ${restartModal}`,retest);
+    } catch {fail(s,'The repair could not be applied. Reset to try again.');}
+  });
+
+  function verify(s) {
+    try {
+      const proof=s.helper.checkRepair(s.doc,s.kind);
+      const verifiedPairs=new Set((proof.verifiedPairs??[]).map(pair));
+      if(proof.verified!==true || proof.taskRecovered!==true || !s.result.confirmedFindings.every(f=>verifiedPairs.has(pair(f)))) {
+        return fail(s,'The keyboard check did not recover the task. The repair was discarded.');
+      }
+      s.stop();
+      s.result={...s.result,mode:'LIVE_REPAIR_VERIFIED',proof,verified:true,taskRecovered:true};
+      display(s);
+      phase(s,'verified','Verified in this fixture: keyboard task recovered.');
+    } catch {fail(s,'The keyboard check could not finish. The repair was discarded.');}
+  }
+
+  function retestModal(s) {
+    const dialog=s.doc.getElementById('preferences');
+    const first=s.doc.getElementById('first-dialog');
+    if(!dialog || dialog.hidden || !first)return fail(s,'The open dialog is unavailable. The repair was discarded.');
+    phase(s,'retest',restartModal);
+    first.focus();
+    let index=0, pending=false;
+    listen(s,event=>{
+      if(pending || s.phase!=='retest')return;
+      const step=modalSteps[index];
+      const matches=event.key===step.key && event.shiftKey===!!step.shift && event.target.id===step.target;
+      const closesEarly=index>0 && (event.key==='Escape' || activate(event,'close-dialog'));
+      if(!matches && !closesEarly)return;
+      pending=true;
+      later(s,()=>{
+        pending=false;
+        if(!matches || dialog.hidden!==step.hidden || s.doc.activeElement?.id!==step.focus) {
+          return fail(s,'The dialog did not complete the guided focus sequence. The repair was discarded.');
+        }
+        index++;
+        if(step.next)phase(s,'retest',step.next);
+        else verify(s);
+      });
+    });
+  }
+
+  retest.addEventListener('click',()=>{
+    const s=session;
+    if(!s || s.phase!=='retest-ready' || !selected(s))return;
+    if(s.kind==='modal')return retestModal(s);
+    const entry=s.doc.getElementById('email');
+    if(!entry)return fail(s,'Keyboard target unavailable. The repair was discarded.');
+    phase(s,'retest','Repaired form: leave email empty, press Tab to Send, then Enter.');
+    entry.focus();
+    let invalidSeen=false, pending=false;
+    listen(s,event=>{
+      if(pending || s.phase!=='retest' || !activate(event,'send'))return;
+      pending=true;
+      later(s,()=>{
+        pending=false;
+        try {
+          if(!invalidSeen) {
+            if(entry.validity.valid || s.doc.activeElement!==entry || entry.getAttribute('aria-invalid')!=='true') {
+              return fail(s,'The invalid submission did not return to the field. The repair was discarded.');
+            }
+            invalidSeen=true;
+            return phase(s,'retest','Now correct the address with test@example.invalid, press Tab to Send, then Enter.');
+          }
+          if(!entry.validity.valid)return;
+          verify(s);
+        } catch {fail(s,'The keyboard check could not finish. The repair was discarded.');}
+      });
+    });
+  });
+
+  reset.addEventListener('click',async()=>{
+    if(!session || session.phase==='resetting')return;
+    const kind=session.kind;
+    clear();
+    const s=session=makeSession(kind);
+    results.textContent='';
+    phase(s,'resetting','Resetting the fixture.',reset);
+    try {
+      await reload(s);
+      if(!isCurrent(s))return;
+      clear(); sync();
+      status.textContent='Fixture ready.';
+      live.focus();
+    } catch {fail(s,'Fixture reset failed. Load the fixture again.');}
+  });
+  return {get active(){return !!session;},start,clear,onLoad(doc){
+    if(session?.doc && session.doc!==doc)fail(session,'Fixture changed. Reset to start a new keyboard check.');
+  }};
+}

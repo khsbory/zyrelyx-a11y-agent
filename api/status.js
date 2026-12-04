@@ -9,5 +9,6 @@ export default function handler(req,res) {
   // Presence is not proof of a call. The live endpoint validates the real settings.
   const modelConfigured=modelConfig.every(name=>Boolean(process.env[name]?.trim()));
   const sharedBudgetConfigured=budgetPrefixes.some(p=>process.env[`${p}_URL`]&&process.env[`${p}_TOKEN`]);
-  return res.status(200).json({mockRepair:true,liveHypothesesConfigured:modelConfigured&&sharedBudgetConfigured,sharedBudgetConfigured,liveRepair:false});
+  const liveConfigured=modelConfigured&&sharedBudgetConfigured;
+  return res.status(200).json({mockRepair:true,liveHypothesesConfigured:liveConfigured,sharedBudgetConfigured,liveRepairConfigured:liveConfigured});
 }
