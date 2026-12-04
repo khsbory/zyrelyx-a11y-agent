@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
 const pages = ['form','modal','controls','alerts','control'];
-const assets = new Set(['index.html','site.js','mock-repair.js','collector.js','dom-accessibility.js','axe.min.js','fixtures/fixture.js','fixtures/proof-form.html','fixtures/proof-form.js',...pages.map(p => `fixtures/${p}.html`)]);
+const assets = new Set(['index.html','site.js','live-preview.js','live-repair-recording.json','mock-repair.js','collector.js','dom-accessibility.js','axe.min.js','fixtures/fixture.js','fixtures/proof-form.html','fixtures/proof-form.js',...pages.map(p => `fixtures/${p}.html`)]);
 const types = new Map(Object.entries({
   '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.mjs':'text/javascript; charset=utf-8',
   '.css':'text/css; charset=utf-8', '.svg':'image/svg+xml', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg',
