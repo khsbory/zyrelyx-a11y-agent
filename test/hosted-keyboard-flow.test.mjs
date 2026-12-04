@@ -139,7 +139,9 @@ test('hosted modal reopens by keyboard, verifies both Tab wraps, and returns foc
   assert.equal(await focus('first-dialog'),true);
   assert.equal((await result(page)).taskRecovered,false);
   await page.keyboard.press('Escape');
-  await status(/Verified.*task recovered/i);
+  await status(/Verified.*task recovered/i).catch(async error=>{
+    throw new Error(`${await page.getByRole('status').textContent()}: ${JSON.stringify(await result(page))}`,{cause:error});
+  });
   const repaired=await result(page);
   assert.equal(repaired.verified,true);
   assert.equal(repaired.taskRecovered,true);
