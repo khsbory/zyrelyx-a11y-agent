@@ -267,7 +267,14 @@ async function dialogObservations({page,frame,call},dialog,opener,preferEscape) 
   return {findings,observations};
 }
 
-export async function runFixture(page,base,key,{fixture,prepare,requested=[],external=fixture!==undefined}={}) {
+// Only positive outputs from the existing post-action checks may add to the hybrid arm.
+function positiveProbeFinding({check,observed}) {
+  return !!observed && check!=='keyboard-toggle' &&
+    (check!=='dialog-return' || observed.focused!=null) &&
+    (check!=='dialog-entry' || observed.focus!=null);
+}
+
+export async function runFixture(page,base,key,{fixture,prepare,requested=[],corroborate=false,external=fixture!==undefined}={}) {
   const url=new URL(base);
   if (url.protocol!=='http:' || url.hostname!=='127.0.0.1' || !url.port || url.username || url.password || url.pathname!=='/' || url.search || url.hash) throw new Error('LOOPBACK_LEASE_REQUIRED');
   // Explicit fixture paths are relative within the external root; keys are output identifiers only.
@@ -282,68 +289,104 @@ export async function runFixture(page,base,key,{fixture,prepare,requested=[],ext
   const observations=[];
   const axe=[{state:'initial',violations:pre.axe}];
   const forms=[];
+  const performed=[];
   let formTargets=0;
-  for (const target of targets.slice(0,probeLimit)) {
-    const probe=(activation,pointer,mode='blank',planned=false)=>withFresh(async state=>{
-      const {page,frame,call}=state;
-      const node=frame.locator(target);
-      const form=await bounded(frame.evaluate(prepareForm,{target,mode}));
-      if (mode!=='blank' && form?.status!=='probed') {
-        forms.push({target,mode,...(form ?? {status:'skipped',reason:'form-target-changed',fields:[]})});
-        return null;
-      }
-      const observeSubmission=form?.status==='probed' && !form.sensitive;
-      await call('begin',{target,formProbe:observeSubmission});
-      let result,formSubmission;
-      try {
-        if (activation==='pointer') await node.click();
-        else { await node.focus(); await page.keyboard.press(activation); }
-        if (observeSubmission) formSubmission=await call('submission');
-        await new Promise(resolve=>setTimeout(resolve,settleMs));
-        result=await call('end');
-      } finally { if (!result) await call('abort').catch(()=>{}); }
-      if (pointer) result.activationFinding=await call('compare',[pointer,result,target]);
-      if (result.openedDialog) axe.push({state:'dialog-open',opener:target,activation,violations:(await call('snapshot')).axe});
-      if (result.dialog) {
-        const dialog=await dialogObservations(state,result.dialog,target,activation!=='pointer');
-        findings.push(...dialog.findings);
-        result.dialogObservations=dialog.observations;
-      }
-      findings.push(...result.findings);
-      const formMode=form?.mode ?? mode;
-      if (form && activation==='pointer') forms.push({target,...form,mode:formMode,submission:formSubmission});
-      observations.push({action:activation,target,planned,evidence:result.evidence,dialog:result.dialog,dialogObservations:result.dialogObservations,
-        ...(form ? {formMode,formInputs:form.fields,formSubmission} : {})});
-      return {...result,formProbe:form};
-    });
-    const pointer=await probe('pointer');
-    const enter=await probe('Enter',pointer);
+  const candidates=targets.slice(0,probeLimit);
+  const probe=(target,activation,pointer,mode='blank',planned=false,isolated=false)=>withFresh(async state=>{
+    const {page,frame,call}=state;
+    const node=frame.locator(target);
+    const form=await bounded(frame.evaluate(prepareForm,{target,mode}));
+    if (mode!=='blank' && form?.status!=='probed') {
+      const skipped=form ?? {status:'skipped',reason:'form-target-changed',fields:[]};
+      if(isolated) return {skipped:skipped.reason};
+      forms.push({target,mode,...skipped});
+      return null;
+    }
+    if(isolated && activation!=='pointer'){
+      await node.focus();
+      if((await call('focus',target)).focused!==target) return {skipped:'target-not-focused'};
+    }
+    const observeSubmission=form?.status==='probed' && !form.sensitive;
+    await call('begin',{target,formProbe:observeSubmission});
+    let result,formSubmission;
+    try {
+      if (activation==='pointer') await node.click();
+      else { if(!isolated) await node.focus(); await page.keyboard.press(activation); }
+      if (observeSubmission) formSubmission=await call('submission');
+      await new Promise(resolve=>setTimeout(resolve,settleMs));
+      result=await call('end');
+    } finally { if (!result) await call('abort').catch(()=>{}); }
+    if (pointer) result.activationFinding=await call('compare',[pointer,result,target]);
+    if (!isolated && result.openedDialog) axe.push({state:'dialog-open',opener:target,activation,violations:(await call('snapshot')).axe});
+    if (!isolated && result.dialog) {
+      const dialog=await dialogObservations(state,result.dialog,target,activation!=='pointer');
+      findings.push(...dialog.findings);
+      result.dialogObservations=dialog.observations;
+    }
+    const formMode=form?.mode ?? mode;
+    const observation={action:activation,target,planned,evidence:result.evidence,dialog:result.dialog,dialogObservations:result.dialogObservations,
+      ...(form ? {formMode,formInputs:form.fields,formSubmission} : {})};
+    if(isolated) return {...observation,findings:result.findings};
+    findings.push(...result.findings);
+    if (form && activation==='pointer') forms.push({target,...form,mode:formMode,submission:formSubmission});
+    observations.push(observation);
+    return {...result,formProbe:form};
+  });
+  for (const target of candidates) {
+    const pointer=await probe(target,'pointer');
+    const enter=await probe(target,'Enter',pointer);
     if (enter.activationFinding) {
-      const space=await probe('Space',pointer);
+      const space=await probe(target,'Space',pointer);
       if (space.activationFinding) findings.push(enter.activationFinding);
     }
     if (pointer.formProbe) {
       if (pointer.formProbe.status==='probed' && formTargets<formTargetLimit) {
         formTargets++;
-        await probe('pointer',null,'invalid');
-        await probe('pointer',null,'valid');
+        await probe(target,'pointer',null,'invalid');
+        await probe(target,'pointer',null,'valid');
       } else {
         for (const mode of ['invalid','valid']) forms.push({target,mode,status:'skipped',reason:pointer.formProbe.reason ?? 'form-target-limit',fields:[]});
       }
     }
-    for(const step of requested.filter(s=>s.target===target)) {
+    for(const step of (corroborate?[]:requested.filter(s=>s.target===target))) {
       if(step.action==='submit-invalid'||step.action==='submit-valid') {
-        if(pointer.formProbe?.status==='probed') await probe('Enter',null,step.action==='submit-invalid'?'invalid':'valid',true);
+        if(pointer.formProbe?.status==='probed') await probe(target,'Enter',null,step.action==='submit-invalid'?'invalid':'valid',true);
       } else if(['pointer','Enter','Space','Tab','Shift+Tab','Escape'].includes(step.action)) {
-        await probe(step.action,null,'blank',true);
+        await probe(target,step.action,null,'blank',true);
       }
     }
+  }
+  if(corroborate) for(const [stepIndex,requestedStep] of requested.entries()) {
+    const {target,action,valueMode}=requestedStep;
+    const receipt={stepIndex,requestedStep};
+    const mode=action==='submit-invalid'?'invalid':action==='submit-valid'?'valid':'blank';
+    if(!candidates.includes(target) || valueMode!==(mode==='blank'?'none':mode) ||
+        (mode==='blank' ? !['pointer','Enter','Space'].includes(action) :
+          !forms.some(row=>row.target===target&&row.mode===mode&&row.status==='probed'))) {
+      performed.push({...receipt,status:'skipped',reason:'step-not-admitted-in-fresh-fixture'});
+      continue;
+    }
+    const replay=()=>probe(target,mode==='blank'?action:'Enter',null,mode,true,true);
+    let primary,repeat;
+    try {
+      primary=await replay();
+      if(primary.skipped){performed.push({...receipt,status:'skipped',reason:primary.skipped});continue;}
+      // A newly observed pair needs a positive witness in another clean context.
+      repeat=await replay();
+    } catch {
+      performed.push({...primary,...receipt,status:'error',reason:'probe-execution-failed',primary});
+      continue;
+    }
+    const id=row=>JSON.stringify([row.check,row.target]);
+    const repeatPairs=new Set((repeat.findings??[]).filter(positiveProbeFinding).map(id));
+    const corroborated=primary.findings.filter(row=>positiveProbeFinding(row)&&repeatPairs.has(id(row)));
+    performed.push({...primary,...receipt,status:corroborated.length?'corroborated':'unconfirmed',repeat,corroborated});
   }
   const unique=new Map();
   for (const row of findings) {
     const id=JSON.stringify([row.check,row.target]);
     if (!unique.has(id)) unique.set(id,row);
   }
-  return {key,findings:[...unique.values()],observations,axe,initial:pre.elements,
+  return {key,findings:[...unique.values()],observations,axe,initial:pre.elements,...(corroborate?{performed}:{}),
     coverage:{candidates:targets.length,probed:Math.min(targets.length,probeLimit),settleMs,formTargetLimit,forms}};
 }

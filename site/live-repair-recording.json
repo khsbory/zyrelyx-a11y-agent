@@ -2,6 +2,11 @@
   "source": "LOCAL_LIVE_SYNTHETIC",
   "recordedAt": "2026-12-04T13:07:45.738Z",
   "recordingSha256": "1cf882652d5c690faa0a74b29ba3c0b2cf26a541c4980b94e7323c2328edc72c",
+  "provenance": {
+    "kind": "stored-recording",
+    "scope": "development-pages-only",
+    "newRun": false
+  },
   "repairs": [
     {
       "fixture": "contact.html",

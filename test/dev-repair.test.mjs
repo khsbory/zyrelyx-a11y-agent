@@ -11,7 +11,7 @@ import { openRepairFixture, serve } from '../scripts/local.mjs';
 const form=`<main><form action="https://never.invalid/" novalidate><span>Reading address</span><input type=email name=address required><p hidden>Check the address format.</p><button>Record reading</button></form></main>`;
 const modal=`<main><button id="launch.1" aria-controls="rack">Inspect rack</button><section role=dialog id=rack hidden><h2>Rack inventory</h2><button>Inspect first shelf</button><button aria-label="Dismiss">×</button></section><button>Next rack</button></main>`;
 async function fixture(t,markup){
-  const built=await build({entryPoints:['site/dev-repair.js'],bundle:true,write:false,format:'iife',globalName:'runtime',plugins:[{name:'shim',setup(b){b.onResolve({filter:/^\.\/dom-accessibility\.js$/},()=>({path:fileURLToPath(import.meta.resolve('dom-accessibility-api'))}));}}]});
+  const built=await build({entryPoints:['site/repair.js'],bundle:true,write:false,format:'iife',globalName:'runtime',plugins:[{name:'shim',setup(b){b.onResolve({filter:/^\.\/dom-accessibility\.js$/},()=>({path:fileURLToPath(import.meta.resolve('dom-accessibility-api'))}));}}]});
   const browser=await chromium.launch();
   t.after(()=>browser.close());
   const page=await browser.newPage();
@@ -154,7 +154,7 @@ test('the served ESM runtime repairs a form inside the no-submit sandbox', async
   const filename='meter.html';
   const {outputFiles:[shim]}=await build({stdin:{contents:'export { computeAccessibleName, computeAccessibleDescription, getRole } from "dom-accessibility-api";',resolveDir:process.cwd()},bundle:true,write:false,format:'esm'});
   await Promise.all([writeFile(resolve(dist,filename),form),writeFile(resolve(dist,'dom-accessibility.js'),shim.contents),
-    cp('site/dev-repair.js',resolve(dist,'dev-repair.js')),cp('site/collector.js',resolve(dist,'collector.js')),
+    cp('site/repair.js',resolve(dist,'repair.js')),cp('site/collector.js',resolve(dist,'collector.js')),
     cp(fileURLToPath(import.meta.resolve('axe-core/axe.min.js')),resolve(dist,'axe.min.js'))]);
   const server=await serve({dist,fixtures:dist,documents:[filename]});
   t.after(()=>server.close());
@@ -162,7 +162,7 @@ test('the served ESM runtime repairs a form inside the no-submit sandbox', async
   t.after(()=>browser.close());
   const {page,frame}=await openRepairFixture({browser,base:server.url,fixture:filename,external:true});
   const {task,independent}=await page.evaluate(async()=>{
-    const [runtime,collector]=await Promise.all([import('/dev-repair.js'),import('/collector.js')]);
+    const [runtime,collector]=await Promise.all([import('/repair.js'),import('/collector.js')]);
     const doc=document.querySelector('iframe').contentDocument;
     const grounds=runtime.collectRepair(doc,'form'), {task,nodes}=grounds;
     const independent=(await collector.snapshotFixture(doc)).findings.find(x=>x.check==='field-name')?.target;

@@ -109,12 +109,47 @@ function validSamples(doc,field) {
 function labelingSource(doc,field) {
   const choices=[...tokens(field.getAttribute('aria-labelledby')).map(id=>doc.getElementById(id)),...(field.labels??[])];
   const explicit=choices.filter(node=>node && shown(node) && text(node));
-  if (explicit.length) return explicit[0];
-  const previous=field.previousElementSibling ?? field.parentElement?.previousElementSibling;
-  if (matches(previous,'label,span,p,strong,b') && !previous.querySelector(tabbable) &&
-      (!matches(previous,'label') || !previous.control || previous.control===field) &&
-      shown(previous) && text(previous)) return previous;
-  return null;
+  if (explicit.length) return {label:explicit[0]};
+  // Infer only an immediately preceding text element, not text scavenged from
+  // arbitrary ancestors. The one-level fallback supports a field in a wrapper.
+  const anchor=field.previousElementSibling ? field : field.parentElement;
+  const previous=anchor?.previousElementSibling;
+  const labelText=text(previous);
+  const inline='span,strong,b,em,i,small,abbr';
+  const textElements=`label,p,div,${inline}`;
+  const meaningful=value=>value.length<=80 && tokens(value).length<=10 && /\p{L}/u.test(value) &&
+    !/^(required|optional|mandatory|not required|please select|select one|n\/a)$/i.test(value.replace(/^[^\p{L}]+|[^\p{L}]+$/gu,''));
+  if (!html(previous) || !field.form.contains(previous) || !matches(previous,textElements) || !meaningful(labelText)) return null;
+  if (anchor!==field && [...anchor.querySelectorAll(`${tabbable},[role]`)].some(node=>node!==field)) return null;
+  for (let n=anchor.previousSibling, steps=0; n!==previous; n=n.previousSibling) {
+    if (++steps>8 || n.nodeType===3 && words(n.nodeValue)) return null;
+  }
+  if (matches(previous,'label[for]') && previous.control!==field) return null;
+  const descendants=previous.querySelectorAll('*');
+  if (descendants.length>8 || [...descendants].some(node=>!html(node)||!matches(node,inline))) return null;
+  if ([previous,...descendants].some(node=>{
+    const css=cssOf(node);
+    return !shown(node)||unavailable(node)||css.clip!=='auto'||css.clipPath!=='none'||
+      matches(node,'[hidden],[role],[aria-live],[contenteditable],'+tabbable);
+  })) return null;
+  const refs=['aria-labelledby','aria-describedby','aria-errormessage'];
+  const ids=new Set([previous,...descendants].map(node=>node.id).filter(Boolean));
+  if (ids.size && [...doc.querySelectorAll(refs.map(attr=>`[${attr}]`).join(','))].some(node=>node!==field &&
+      refs.some(attr=>tokens(node.getAttribute(attr)).some(id=>ids.has(id))))) return null;
+
+  const competing=previous.previousElementSibling;
+  if (matches(competing,textElements) && !competing.querySelector(tabbable) && !matches(competing,'label[for]') &&
+      shown(competing) && meaningful(text(competing))) return null;
+
+  // Measure the text, not the (possibly full-width) wrapper box.
+  const range=doc.createRange();
+  range.selectNodeContents(previous);
+  const source=range.getBoundingClientRect(), target=field.getBoundingClientRect();
+  const gapX=Math.max(0,target.left-source.right,source.left-target.right);
+  const gapY=Math.max(0,target.top-source.bottom,source.top-target.bottom);
+  const box=previous.getBoundingClientRect();
+  return box.width>2 && box.height>2 && source.width>0 && source.height>0 && gapX<=48 && gapY<=32 ?
+    {label:previous,inferredLabelText:labelText} : null;
 }
 
 function errorSource(doc,field,form) {
@@ -153,7 +188,7 @@ function formRoute(doc,hints) {
     if (submits.length!==1) {reason=submits.length ? 'form-submit-ambiguous' : 'form-submit-missing'; continue;}
     const {field,error,valid,invalid}=candidates[0];
     if (!form.contains(field) || !form.contains(submits[0])) {reason='form-control-outside-form';continue;}
-    routes.push({form,field,submit:submits[0],error,label:labelingSource(doc,field),valid,invalid});
+    routes.push({form,field,submit:submits[0],error,...labelingSource(doc,field),valid,invalid});
   }
   return routes.length===1 ? {route:routes[0]} : miss(routes.length ? 'form-field-ambiguous' : reason);
 }
@@ -259,7 +294,7 @@ function discover(doc,kind,hints) {
       const selector=selectorFor(doc,node);
       if (!selector) return null;
       const namingSource=['title','label','control'].includes(purpose);
-      const observedText=namingSource && !node.matches('input,textarea,select,[contenteditable]')
+      const observedText=purpose==='label' && route.inferredLabelText ? route.inferredLabelText : namingSource && !node.matches('input,textarea,select,[contenteditable]')
         ? [...node.childNodes].filter(child=>child.nodeType===3).map(child=>child.nodeValue).join(' ').replace(/\s+/g,' ').trim() : '';
       row={selector,tag:node.localName,role:getRole(node),name:name(node).slice(0,MAX_VALUE),text:observedText.slice(0,MAX_VALUE),purposes:[]};
       nodeRows.set(node,row); map.set(selector,node); nodes.push(row);

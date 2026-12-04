@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { creditDevelopmentRepair, runDevelopmentRepair } from '../scripts/dev-eval.mjs';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { chromium } from 'playwright';
+import { creditDevelopmentRepair, runRepair } from '../scripts/repair-runtime.mjs';
+import { serve } from '../scripts/local.mjs';
 
 test('generic verification credits only the independently grounded pair, not a task',()=>{
   const finding={check:'expanded-state',target:'#toggle'};
@@ -17,7 +21,7 @@ test('generic verification credits only the independently grounded pair, not a t
 });
 
 test('a control with no confirmed findings does not open a repair context',async()=>{
-  const repair=await runDevelopmentRepair({raw:{findings:[]},agent:{status:'ok',confirmed:[]}});
+  const repair=await runRepair({raw:{findings:[]},agent:{status:'ok',confirmed:[]}});
   assert.equal(repair.status,'not-applicable');
   assert.equal(repair.reason,'NO_CONFIRMED_FINDINGS');
   assert.deepEqual(repair.pairStatuses,[]);
@@ -25,7 +29,7 @@ test('a control with no confirmed findings does not open a repair context',async
 
 test('an uncorroborated confirmation has a pair reason and does not call a provider',async()=>{
   const finding={check:'control-name',target:'#button'};
-  const repair=await runDevelopmentRepair({raw:{findings:[]},agent:{status:'ok',confirmed:[finding]}});
+  const repair=await runRepair({raw:{findings:[]},agent:{status:'ok',confirmed:[finding]}});
   assert.equal(repair.verified,false);
   assert.deepEqual(repair.pairStatuses.map(({check,target,status,reason})=>({check,target,status,reason})),
     [{...finding,status:'unsupported',reason:'NO_INDEPENDENT_FINDING'}]);
@@ -33,7 +37,7 @@ test('an uncorroborated confirmation has a pair reason and does not call a provi
 
 test('a confirmed control activation without an eligible mapping does not earn credit',async()=>{
   const finding={check:'control-activation',target:'#button'};
-  const repair=await runDevelopmentRepair({raw:{findings:[finding]},agent:{status:'ok',confirmed:[finding]}});
+  const repair=await runRepair({raw:{findings:[finding]},agent:{status:'ok',confirmed:[finding]}});
   assert.equal(repair.verified,false);
   assert.deepEqual(repair.attempts,[]);
   assert.equal(repair.pairStatuses[0].reason,'NO_ELIGIBLE_REPAIR_MAPPING');
@@ -47,6 +51,52 @@ async function workspace(t){
   return scratch;
 }
 
+async function nameOnlyRepair(t,markup,provider){
+  const scratch=await workspace(t),fixture='name.html';
+  const {outputFiles:[shim]}=await build({stdin:{contents:'export {computeAccessibleName, computeAccessibleDescription, getRole} from "dom-accessibility-api";',resolveDir:process.cwd()},bundle:true,write:false,format:'esm'});
+  await Promise.all([
+    writeFile(resolve(scratch,fixture),`<!doctype html><html lang="en"><title>Station</title><main><form>${markup}<button>Check</button></form></main></html>`),
+    writeFile(resolve(scratch,'dom-accessibility.js'),shim.contents),
+    cp('site/repair.js',resolve(scratch,'repair.js')),cp('site/collector.js',resolve(scratch,'collector.js')),
+    cp(fileURLToPath(import.meta.resolve('axe-core/axe.min.js')),resolve(scratch,'axe.min.js')),
+  ]);
+  const server=await serve({dist:scratch,fixtures:scratch,documents:[fixture]});
+  t.after(()=>server.close());
+  const browser=await chromium.launch();
+  t.after(()=>browser.close());
+  const finding={check:'field-name',target:'#station'};
+  return runRepair({browser,base:server.url,fixture,external:true,raw:{findings:[finding]},
+    agent:{status:'ok',confirmed:[finding]},provider});
+}
+
+test('nearby preceding sibling text can verify a name without claiming form task recovery',async t=>{
+  let calls=0;
+  const repair=await nameOnlyRepair(t,'<div id="caption"><strong>Station code</strong></div><input id="station" required>',async ({evidence,task})=>{
+    calls++;
+    const source=evidence.nodes.find(node=>node.purposes.includes('label'));
+    assert.equal(source?.selector,'#caption');
+    assert.equal(source?.text,'Station code');
+    assert.equal(task.error,null);
+    return {operations:[{op:'linkLabel',target:task.field,related:source.selector,value:null}]};
+  });
+  assert.equal(repair.status,'verified',repair.reason);
+  assert.deepEqual(repair.verifiedPairs,[{check:'field-name',target:'#station'}]);
+  assert.equal(repair.taskRecovered,false);
+  assert.equal(calls,1);
+});
+
+test('an ungrounded nearby name never reaches the repair provider',async t=>{
+  let calls=0;
+  const repair=await nameOnlyRepair(t,'<div>Account code</div><div>Station code</div><input id="station" required>',async ()=>{
+    calls++;
+    return {operations:[]};
+  });
+  assert.equal(repair.status,'unsupported');
+  assert.equal(repair.pairStatuses[0].reason,'FORM_NAME_SOURCE_UNGROUNDED');
+  assert.equal(repair.verified,false);
+  assert.equal(calls,0);
+});
+
 test('multiple repair groups on one page retain their own provider receipts and exact pair proof',async t=>{
   const {runEvaluation}=await import('../scripts/eval.mjs');
   const scratch=await workspace(t),fixtures=resolve(scratch,'fixtures');
@@ -57,9 +107,9 @@ test('multiple repair groups on one page retain their own provider receipts and 
     </main></html>`);
   const defects=['#first','#second'].map(target=>({check:'expanded-state',target}));
   const manifest=resolve(scratch,'manifest.json');
-  await writeFile(manifest,JSON.stringify({version:2,pages:{groups:{fixture:'grouped.html',defects}}}));
+  await writeFile(manifest,JSON.stringify({version:2,pages:{groups:{fixture:'grouped.html',defects:[defects[0]]}}}));
   const transport=[];
-  const env={LOCALAPPDATA:scratch,FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-groups',
+  const env={LOCALAPPDATA:scratch,FIXPROOF_TRUSTED_SYNTHETIC_EXTERNAL:'1',FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-groups',
     FIXPROOF_DAILY_CALL_LIMIT:'3',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
   const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
     '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
@@ -92,6 +142,7 @@ test('multiple repair groups on one page retain their own provider receipts and 
   assert.equal(page.agentMetrics.verified,2);
   assert.equal(page.agentMetrics.taskRecovered,0);
   assert.equal(complete.repairTotals.verified,2);
+  assert.equal(complete.repairRollup.verifiedManifestPairs,1);
   assert.equal(complete.repairTotals.providerResponses,2);
   assert.equal(complete.repairTotals.taskRecovered,0);
 });
@@ -104,7 +155,7 @@ test('an incomplete form can repair a grounded name without claiming task recove
     <form><span>Reply email</span><input id="mail" type="email" required><button>Check</button></form></main></html>`);
   const finding={check:'field-name',target:'#mail'}, manifest=resolve(scratch,'manifest.json');
   await writeFile(manifest,JSON.stringify({version:2,pages:{form:{fixture:'form.html',defects:[finding]}}}));
-  const env={LOCALAPPDATA:scratch,FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-form',
+  const env={LOCALAPPDATA:scratch,FIXPROOF_TRUSTED_SYNTHETIC_EXTERNAL:'1',FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-form',
     FIXPROOF_DAILY_CALL_LIMIT:'2',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
   const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
     '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
@@ -222,7 +273,7 @@ test('external live-mode evaluation follows renamed DOM evidence without sending
     return new Response(JSON.stringify({model:'offline-variation',choices:[{message:{content:JSON.stringify(answer)}}]}));
   };
   const out=resolve(scratch,'result.jsonl');
-  const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',out,'--agent','live','--repair','live'],{env,fetcher,onLine:()=>{}});
+  const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',out,'--agent','live','--repair','live'],{env:{...env,FIXPROOF_TRUSTED_SYNTHETIC_EXTERNAL:'1'},fetcher,onLine:()=>{}});
   const rows=(await readFile(result.path,'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(result.ok,true,JSON.stringify(rows.filter(row=>row.repair).map(row=>[row.key,row.repair.status,row.repair.error])));
   assert.deepEqual(rows.filter(row=>row.type==='page').map(row=>row.key),pages.map(([key])=>key));
@@ -234,6 +285,7 @@ test('external live-mode evaluation follows renamed DOM evidence without sending
   assert.equal(repairs[1].repaired.probe.closeReturn,repairs[1].baseline.observation.task.opener);
   assert.equal(requests.filter(name=>name==='fixproof_repair').length,2);
   assert.equal(rows.at(-1).sourceIntegrity,'verified');
+  assert.equal(rows.at(-1).repairRollup.verifiedManifestPairs,2);
   assert.equal(Object.keys(rows.at(-1).externalSha256).length,pages.length+1);
   for(const [file,hash] of Object.entries(rows.at(-1).externalSha256)) assert.equal(digest(await readFile(resolve(fixtures,file))),hash);
   for(const [file,hash] of Object.entries(sourceSha256)) assert.equal(digest(await readFile(file)),hash);

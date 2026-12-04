@@ -14,6 +14,15 @@ test('quota fallback is only a labeled, separate recording with receipts',async(
  assert.equal(result.recording.repairs.length,2);
  assert.ok(result.recording.repairs.every(r=>r.providerResponse.status===200&&r.verified&&r.taskRecovered));
 });
+test('packaged replay discloses dated, development-only provenance with no current verification',async()=>{
+ const file=await readFile(new URL('../site/live-repair-recording.json',import.meta.url),'utf8');
+ const result=await previewResult({},async path=>path==='/api/hypothesize'?fetcher(429,{code:'MODEL_BUDGET_EXHAUSTED'})():fetcher(200,JSON.parse(file))());
+ assert.deepEqual(result.replay,{
+   kind:'stored-recording', scope:'development-pages-only', recordedAt:'2026-12-04T13:07:45.738Z', newRun:false,
+ });
+ assert.equal(result.verified,false);
+ assert.equal(result.currentFixtureVerified,false);
+});
 test('quota exhausted during repair plays a recording and returns no applicable edit',async()=>{
  const recording=JSON.parse(await readFile(new URL('../site/live-repair-recording.json',import.meta.url),'utf8'));
  const result=await requestProposal({kind:'form',candidates:['form-name-validation'],evidence:{supported:true}},new AbortController().signal,async path=>{

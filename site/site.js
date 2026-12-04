@@ -1,6 +1,6 @@
 import {snapshotFixture} from './collector.js';
 import {runMockRepair} from './mock-repair.js';
-import {attachLiveFlow, previewResult, supportsLiveRepair} from './live-preview.js';
+import {attachLiveFlow, previewResult, replayBanner, supportsLiveRepair} from './live-preview.js';
 const allowed=new Set(['form','modal','controls','alerts','control']);
 const iframe=document.querySelector('#fixture');
 const status=document.querySelector('#status');
@@ -57,7 +57,7 @@ live.addEventListener('click',async()=>{
     const {elements}=await snapshotFixture(iframe.contentDocument);
     const result=await previewResult({initial:elements,observations:[]});
     results.textContent=JSON.stringify(result,null,2);
-    status.textContent=result.mode==='REPLAY'?'REPLAY — saved live-model results, not a new run.':result.mode==='LIVE_HYPOTHESES_ONLY'?'Live hypotheses ready. No finding or repair verified.':'Live snapshot analysis unavailable.';
+    status.textContent=result.mode==='REPLAY'?replayBanner(result):result.mode==='LIVE_HYPOTHESES_ONLY'?'Live hypotheses ready. No finding or repair verified.':'Live snapshot analysis unavailable.';
   } catch {status.textContent='Live analysis failed; no result was verified.';}
   finally {busy=load.disabled=collect.disabled=repair.disabled=live.disabled=false; live.focus();}
 });

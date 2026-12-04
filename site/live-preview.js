@@ -10,8 +10,21 @@ async function loadRecording(payload,fetcher) {
   const saved=await fetcher('/live-repair-recording.json',{cache:'no-store',signal:AbortSignal.timeout(5000)});
   if(!saved.ok) return {mode:'UNAVAILABLE',code:payload.code??'RECORDING_UNAVAILABLE',verified:false};
   const recording=await saved.json();
-  if(recording.source!=='LOCAL_LIVE_SYNTHETIC' || !Array.isArray(recording.repairs) || !recording.repairs.length || recording.repairs.some(r=>r.providerResponse?.status!==200||r.verified!==true||r.taskRecovered!==true)) return {mode:'UNAVAILABLE',code:'RECORDING_INVALID',verified:false};
-  return {mode:'REPLAY',code:payload.code??'MODEL_UNAVAILABLE',currentFixtureVerified:false,recording};
+  const {kind,scope,newRun}=recording?.provenance??{};
+  const recordedAt=recording?.recordedAt;
+  if(kind!=='stored-recording'||scope!=='development-pages-only'||newRun!==false||
+     typeof recordedAt!=='string'||!/^2026-12-04T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(recordedAt)||
+     !Number.isFinite(Date.parse(recordedAt))||new Date(recordedAt).toISOString()!==recordedAt||
+     recording.source!=='LOCAL_LIVE_SYNTHETIC'||!Array.isArray(recording.repairs)||!recording.repairs.length||
+     recording.repairs.some(r=>r?.providerResponse?.status!==200||r.verified!==true||r.taskRecovered!==true)) return {mode:'UNAVAILABLE',code:'RECORDING_INVALID',verified:false};
+  return {mode:'REPLAY',code:payload.code??'MODEL_UNAVAILABLE',replay:{kind,scope,newRun,recordedAt},currentFixtureVerified:false,verified:false,taskRecovered:false,recording};
+}
+
+export function replayBanner(packet) {
+  if(packet.recording && packet.replay?.kind==='stored-recording') {
+    return `REPLAY — ${packet.replay.recordedAt.slice(0,10)} stored recording from development pages only; not a new run. Nothing was verified or applied on the current fixture.`;
+  }
+  return 'REPLAY — saved results, not a new run. Nothing was verified or applied on the current fixture.';
 }
 
 export const supportsLiveRepair=kind=>kind==='form'||kind==='modal';
@@ -108,7 +121,7 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
     sync(); results.textContent='';
     phase(s,'loading','Loading a fresh fixture for the live keyboard check.',reset);
     try {
-      const [doc,helper,collector]=await Promise.all([reload(s),import('./dev-repair.js'),import('./collector.js')]);
+      const [doc,helper,collector]=await Promise.all([reload(s),import('./repair.js'),import('./collector.js')]);
       if(!isCurrent(s))return;
       s.doc=doc; s.helper=helper; s.collector=collector;
       s.task=helper.collectRepair(doc,kind).task;
@@ -186,7 +199,7 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
       if(packet.mode==='REPLAY') {
         s.result={mode:'REPLAY',recorded:packet,currentFixtureVerified:false,verified:false,taskRecovered:false};
         display(s);
-        return phase(s,'replay','REPLAY — saved results from a separate run. Nothing was verified or applied here.',reset);
+        return phase(s,'replay',replayBanner(packet),reset);
       }
       if(packet.mode!=='LIVE_HYPOTHESES_ONLY')return fail(s,'Live hypotheses unavailable. No repair was requested.');
       phase(s,'recheck','Independently rechecking live hypotheses against this fixture.');
@@ -207,7 +220,7 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
       if(response.mode==='REPLAY') {
         s.result={mode:'REPLAY',recorded:response,currentFixtureVerified:false,verified:false,taskRecovered:false};
         display(s);
-        phase(s,'replay','REPLAY — repair quota reached. Nothing was verified on this fixture.',reset);
+        phase(s,'replay',replayBanner(response),reset);
         return;
       }
       if(response.mode==='UNAVAILABLE')return fail(s,'Repair quota reached and replay unavailable. No edit was applied.');

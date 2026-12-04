@@ -46,7 +46,7 @@ export async function loadScorer({cwd,manifestPath,development}) {
       const mismatch=agent.hypotheses.filter(h=>expected.some(e=>e.target===h.target)&&!expected.some(e=>pair(e)===pair(h)));
       return {status:'ok',accurate:scored.detected,falsePositives:scored.falsePositives,classificationMismatch:mismatch.length,verified:agent.confirmed.filter(x=>x.verified).length,taskRecovered:agent.confirmed.filter(x=>x.taskRecovered).length,failures:scored.failures,unconfirmed:agent.unconfirmed.length};
     },
-    score(key,raw) {
+    score(key,raw,agent) {
       const {expected,maps}=pages.get(key);
       const mapped=[];
       const unmapped=[];
@@ -55,7 +55,9 @@ export async function loadScorer({cwd,manifestPath,development}) {
         if (match) mapped.push(match);
         else unmapped.push({state,opener,activation,rule,impact,target,summary});
       }
-      return {collector:match(expected,raw.findings),baseline:{...match(expected,mapped),unmapped}};
+      const probeFindings=agent?.status==='ok'?agent.confirmed.filter(row=>row.provenance?.source==='agent-probe'):[];
+      return {collector:match(expected,raw.findings),baseline:{...match(expected,mapped),unmapped},
+        ...(agent?{hybrid:match(expected,[...raw.findings,...probeFindings])}:{})};
     },
   };
 }

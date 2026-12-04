@@ -10,7 +10,7 @@ const hypothesis = (check,target) => ({check,target,severity:2,evidenceId:'S1',q
 const hostedHeaders=Object.fromEntries(JSON.parse(await readFile(new URL('../vercel.json',import.meta.url),'utf8'))
   .headers.find(row=>row.source==='/(.*)').headers.map(({key,value})=>[key.toLowerCase(),value]));
 
-async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHESES_ONLY',onHypothesize}={}) {
+async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHESES_ONLY',onHypothesize,quotaAt}={}) {
   const server=await serve();
   const browser=await chromium.launch().catch(async error=>{await server.close(); throw error;});
   t.after(async()=>{await browser.close(); await server.close();});
@@ -19,6 +19,11 @@ async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHES
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.origin!==new URL(server.url).origin)return route.abort();
+    // Serve the built recording as the static host would; loopback does not map .json to a MIME type.
+    if(url.pathname==='/live-repair-recording.json') {
+      assert.equal(route.request().method(),'GET');
+      return route.fulfill({path:'dist/live-repair-recording.json',contentType:'application/json'});
+    }
     if(!url.pathname.startsWith('/api/')) {
       if(route.request().resourceType()!=='document')return route.continue();
       const response=await route.fetch({maxRedirects:0});
@@ -26,10 +31,15 @@ async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHES
     }
     assert.equal(route.request().method(),'POST');
     calls.push({path:url.pathname,body:route.request().postDataJSON()});
-    if(url.pathname==='/api/hypothesize') {await onHypothesize?.(page); return route.fulfill({json:{mode,hypotheses,steps:[],verified:true}});}
+    if(url.pathname==='/api/hypothesize') {
+      if(quotaAt==='hypotheses')return route.fulfill({status:429,json:{code:'MODEL_BUDGET_EXHAUSTED'}});
+      await onHypothesize?.(page);
+      return route.fulfill({json:{mode,hypotheses,steps:[],verified:true}});
+    }
     assert.equal(url.pathname,'/api/repair');
     const input=calls.at(-1).body;
     parseRepairRequest(input);
+    if(quotaAt==='repair')return route.fulfill({status:429,json:{code:'MODEL_BUDGET_EXHAUSTED'}});
     const {kind,task,evidence}=input;
     const op=(op,target,related=null,value=null)=>({op,target,related,value});
     const label=evidence.nodes.find(n=>n.purposes.includes('label'))?.selector;
@@ -171,6 +181,29 @@ test('a replay never requests a live repair or verifies the current fixture',asy
   assert.equal(payload.verified,false);
   assert.equal(payload.taskRecovered,false);
   assert.equal(await flow.frame.getByRole('textbox',{name:'Email address'}).count(),0);
+});
+
+const datedReplay=/REPLAY.*2026-12-04.*development pages only.*not a new run.*Nothing was verified or applied/i;
+
+test('repair quota shows a dated development-only replay banner and offers no edit',async t=>{
+  const flow=await setup(t,{hypotheses:[hypothesis('field-name','#email')],quotaAt:'repair'});
+  await startForm(flow);
+  await flow.status(/REPLAY/);
+  assert.match(await flow.page.getByRole('status').textContent(),datedReplay);
+  assert.deepEqual(flow.calls.map(c=>c.path),['/api/hypothesize','/api/repair']);
+  assert.equal(await flow.page.getByRole('button',{name:'Apply proposed repair'}).count(),0);
+  const payload=await result(flow.page);
+  assert.equal(payload.recorded.replay.scope,'development-pages-only');
+  assert.equal(payload.currentFixtureVerified,false);
+  assert.equal(payload.taskRecovered,false);
+});
+
+test('hypothesis quota shows the dated replay banner without requesting repair',async t=>{
+  const flow=await setup(t,{quotaAt:'hypotheses'});
+  await startForm(flow);
+  await flow.status(/REPLAY/);
+  assert.match(await flow.page.getByRole('status').textContent(),datedReplay);
+  assert.deepEqual(flow.calls.map(c=>c.path),['/api/hypothesize']);
 });
 
 test('an ungrounded repair selector is never offered for application',async t=>{

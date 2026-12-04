@@ -69,7 +69,7 @@ async function call(page,kind,action,proposal,grounds){
         }
         window.repairEdit=prepareGenericRepair(doc,proposal,grounds);
       } else {
-        const {collectRepair,prepareRepair,checkRepair}=await import('/dev-repair.js');
+        const {collectRepair,prepareRepair,checkRepair}=await import('/repair.js');
         const collect=()=>collectRepair(doc,kind,grounds?.hints);
         if(action==='collect') return collect();
         if(action==='check') return checkRepair(doc,kind);
@@ -322,7 +322,7 @@ async function attemptRepair(lease,{kind,rows,hints},provider){
   } finally { await Promise.all([baselinePage?.close(),repairedPage?.close()]); }
 }
 
-export async function runDevelopmentRepair({browser,base,fixture,external=false,raw,recheck,agent,provider}){
+export async function runRepair({browser,base,fixture,external=false,raw,recheck,agent,provider}){
   if(agent?.status!=='ok') return empty('diagnostic-unavailable',{reason:'DIAGNOSTIC_UNAVAILABLE',pairStatuses:[],attempts:[],recoveredTaskCount:0});
   const confirmed=uniquePairs((agent.confirmed??[]).map(pair));
   if(!confirmed.length) return empty('not-applicable',{reason:'NO_CONFIRMED_FINDINGS',pairStatuses:[],attempts:[],recoveredTaskCount:0});

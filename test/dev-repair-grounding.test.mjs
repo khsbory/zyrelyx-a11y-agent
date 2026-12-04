@@ -5,7 +5,7 @@ import {build} from 'esbuild';
 import {chromium} from 'playwright';
 
 async function fixture(t,markup) {
-  const {outputFiles:[script]}=await build({stdin:{contents:`export * from './site/dev-repair.js';
+  const {outputFiles:[script]}=await build({stdin:{contents:`export * from './site/repair.js';
     export {beginProbe,snapshotFixture} from './site/collector.js';`,resolveDir:process.cwd()},bundle:true,write:false,format:'iife',globalName:'runtime',plugins:[{name:'shim',setup(b){b.onResolve({filter:/^\.\/dom-accessibility\.js$/},()=>({path:fileURLToPath(import.meta.resolve('dom-accessibility-api'))}));}}]});
   const browser=await chromium.launch();
   t.after(()=>browser.close());
@@ -32,6 +32,30 @@ async function apply(page,g,hints,operations) {
     edit.apply();
   },{g,hints,operations});
 }
+
+test('name inference refuses ambiguous, unrelated, hidden, and noisy preceding siblings',async t=>{
+  const {page}=await fixture(t,'<main></main>');
+  const cases={
+    'label for another control':'<input id="other"><label for="other">Account code</label><input id="field" required>',
+    'ARIA source for another control':'<input aria-labelledby="caption"><span id="caption">Account code</span><input id="field" required>',
+    'interactive descendant':'<span><a href="#other">Account code</a></span><input id="field" required>',
+    'competing preceding texts':'<span>Account code</span><span>Station code</span><input id="field" required>',
+    'intervening bare text':'<span>Account code</span> Station code <input id="field" required>',
+    'wrapper with multiple controls':'<span>Account code</span><div><input id="field" required><input aria-label="Station code"></div>',
+    'hidden descendant':'<span>Station <strong hidden>Account</strong></span><input id="field" required>',
+    'visually distant text':'<span style="margin-right:110px">Station code</span><input id="field" required>',
+    'screen-reader-only styled text':'<span style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">Station code</span><input id="field" required>',
+    'punctuation only':'<small>***</small><input id="field" required>',
+    'required marker':'<span>(required)</span><input id="field" required>',
+    'overlong text':`<div>${'Station'.repeat(12)}</div><input id="field" required>`,
+  };
+  for (const [scenario,markup] of Object.entries(cases)) await t.test(scenario,async()=>{
+    await page.locator('main').evaluate((main,markup)=>{main.innerHTML=`<form>${markup}<button>Check</button></form>`;},markup);
+    const g=await collect(page,'form',{findings:[{check:'field-name',target:'#field'}]});
+    assert.equal(g.task?.field,'#field',g.reason);
+    assert.equal(g.nodes.some(node=>node.purposes.includes('label')),false);
+  });
+});
 
 test('confirmed field disambiguates multiple candidates; CSS error restores and no value leaves the page',async t=>{
   const {page,requests,reset}=await fixture(t,`<style>#notice {display:flex}</style><main>
