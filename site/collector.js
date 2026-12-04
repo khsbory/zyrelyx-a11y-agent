@@ -57,22 +57,35 @@ export async function snapshotFixture(doc) {
       findings.push(finding('field-name',target,state));
     }
     const name=normalize(state.name);
-    if (element.matches(`${BUTTONS},${LINKS}`) && (!/[\p{L}\p{N}]/u.test(name) || /^(?:button|link|menu|click here|more)$/i.test(name))) {
-      findings.push(finding('meaningless-name',target,state));
+    if (element.matches(`${BUTTONS},${LINKS}`)) {
+      if (!/[\p{L}\p{N}]/u.test(name)) findings.push(finding('control-name',target,state));
+      else if (/^(?:button|link|menu|click here|more)$/i.test(name)) findings.push(finding('meaningless-name',target,state));
     }
     if (visibleDialog(element) && !normalize(state.name)) findings.push(finding('dialog-name',target,state));
   }
   return {findings,axe,elements,focus:doc.activeElement?.id || null};
 }
 
-const ACTION_CANDIDATES = `${BUTTONS},details > summary`;
+const TAB_ACTIONS = 'span[tabindex],div[tabindex]';
+const ACTION_CANDIDATES = `${BUTTONS},${TAB_ACTIONS},details > summary`;
+const CONTROL_TEXT = `${BUTTONS},details > summary,${FIELDS},${LINKS},label,[contenteditable],[role~="tab"],[role~="menuitem"],[role~="option"]`;
 const rendered = element => Boolean(element?.isConnected && element.checkVisibility({visibilityProperty:true,opacityProperty:true}));
 const OMIT = 'head,script,style,template,link,meta';
+
+const hasTabStop = node => node.matches(TAB_ACTIONS) && /^[+-]?\d+$/.test(node.getAttribute('tabindex').trim()) && node.tabIndex >= 0;
+const buttonLike = node => node.matches(NATIVE_BUTTON) || (node.matches('[role~="button"]') && roleOf(node) === 'button') || hasTabStop(node);
+function insideControl(node) {
+  if (node.closest(CONTROL_TEXT)) return true;
+  for (let parent = node.closest(TAB_ACTIONS); parent; parent = parent.parentElement?.closest(TAB_ACTIONS)) {
+    if (hasTabStop(parent)) return true;
+  }
+  return false;
+}
 
 export function actionTargets(doc) {
   return [...doc.querySelectorAll(ACTION_CANDIDATES)]
     .filter(element => rendered(element) && enabled(element) &&
-      (element.matches(NATIVE_BUTTON) || roleOf(element) === 'button' ||
+      (buttonLike(element) ||
         (element.localName === 'summary' && element.parentElement?.querySelector(':scope > summary') === element)))
     .map(selectorFor);
 }
@@ -96,7 +109,7 @@ function pressedSignal(element) {
     if (/^(true|on|pressed)$/i.test(value ?? '')) return true;
     if (/^(false|off|unpressed)$/i.test(value ?? '')) return false;
   }
-  return ['pressed','is-pressed','active','is-active','selected','is-selected'].some(token => element.classList.contains(token));
+  return [...element.classList].some(token => /^(?:is-)?(?:on|pressed|active|selected|toggled)$|--(?:on|pressed|active|selected|toggled)$/i.test(token));
 }
 
 function measure(element) {
@@ -105,7 +118,7 @@ function measure(element) {
     pressed:attr(element,'pressed'), invalid:attr(element,'invalid'), checked:attr(element,'checked') ??
       (element.matches('input[type="radio" i],input[type="checkbox" i]') ? element.checked : null),
     selected:attr(element,'selected') ?? (element.matches('select') ? element.selectedIndex : null),
-    pressedSignal: element.matches(BUTTONS) ? pressedSignal(element) : null,
+    pressedSignal: buttonLike(element) ? pressedSignal(element) : null,
     open: element.matches('dialog,details') ? element.open : element.matches(':popover-open') || null,
     blocked: isField(element) ? !enabled(element) : null,
     live:liveOf(element),
@@ -116,7 +129,7 @@ function measure(element) {
 
 function readPage(doc) {
   return new Map([doc.body,...doc.querySelectorAll('body *')].filter(node => !node.closest(OMIT))
-    .map(node => [node, { ...measure(node), target:selectorFor(node) }]));
+    .map(node => [node, { ...measure(node), target:selectorFor(node), neighbors:[node.previousElementSibling,node.nextElementSibling] }]));
 }
 
 function diffs(before, after) {
@@ -129,7 +142,7 @@ function diffs(before, after) {
       continue;
     }
     for (const key of Object.keys(a)) {
-      if (key === 'target' || key === 'content' || a[key] === b[key]) continue;
+      if (key === 'target' || key === 'content' || key === 'neighbors' || a[key] === b[key]) continue;
       if (a.visible || a.exposed || b.visible || b.exposed) {
         changes.push({ target:b.target, property:key, before:a[key], after:b[key] });
       }
@@ -150,31 +163,85 @@ function describeMutations(records, before) {
   });
 }
 
-function buttonFindings(action, target, originalControls, before, after, hasActivationEffect) {
-  const prior = before.get(action), next = after.get(action);
-  if (!prior || !next || !action.matches(BUTTONS)) return [];
-  const findings = [];
+const surfaced = state => Boolean(state?.visible && state.exposed);
+const inSubtree = (node, roots) => [...roots].some(root => root.contains(node));
+
+function disclosureChanges(action, originalControls, before, after, excluded, formInteraction) {
+  if (!buttonLike(action) || action.hasAttribute('popovertarget')) return [];
   const controls = new Set([...originalControls,...idReferences(action.ownerDocument,attr(action,'controls'))]);
-  const changedControls = [...controls].filter(node => !node.matches(DIALOGS) && !statusCandidate(node) &&
-    Boolean(before.get(node)?.exposed) !== Boolean(after.get(node)?.exposed));
-  if (hasActivationEffect && changedControls.length && !action.hasAttribute('popovertarget')) {
-    const directions = new Set(changedControls.map(node => Boolean(after.get(node)?.exposed)));
+  function changed(node) {
+    return !node.contains(action) && !action.contains(node) && !node.matches(DIALOGS) && !inSubtree(node,excluded) &&
+      !statusSemantics(node) && surfaced(before.get(node)) !== surfaced(after.get(node));
+  }
+  const linked = [...controls].filter(changed);
+  if (linked.length || formInteraction) return linked;
+  // An implicit disclosure needs a structural relationship and panel-like content.
+  // IDs and labels do not enter the inference. Bare messages are handled as status.
+  for (const scope of [action,action.parentElement]) {
+    if (!scope || scope.matches('body,html')) continue;
+    const nearby = new Set();
+    for (const peer of [...(before.get(scope)?.neighbors ?? []),
+      scope.previousElementSibling, scope.nextElementSibling]) {
+      if (peer) nearby.add(peer);
+    }
+    const panels = [...nearby].filter(node => changed(node) && !node.matches(OMIT) &&
+      (node.matches('section,article,aside,ul,ol,table,fieldset,nav,[role~="region"],[role~="group"]') ||
+       (node.matches('div') && !buttonLike(node) && (node.childElementCount > 0 ||
+        (!!before.get(node)?.text && before.get(node)?.text === after.get(node)?.text)))));
+    if (panels.length === 1) return panels;
+  }
+  return [];
+}
+
+const INVERSES = ['on off','show hide','expand collapse','open close','enable disable','play pause','mute unmute',
+  'add remove','start stop','lock unlock','follow unfollow','subscribe unsubscribe','like unlike','pin unpin',
+  'select deselect','check uncheck','save unsave','favorite unfavorite','mark unmark'].map(pair => pair.split(' '));
+
+function reversibleLabel(before, after) {
+  const a = normalize(before).toLowerCase(), b = normalize(after).toLowerCase();
+  if (!a || !b || a === b) return false;
+  const x = a.split(' ')[0], y = b.split(' ')[0];
+  return (a.slice(x.length) === b.slice(y.length) && INVERSES.some(pair => pair.includes(x) && pair.includes(y))) ||
+    (a.endsWith(' on') && a.slice(0,-3) + ' off' === b) || (b.endsWith(' on') && b.slice(0,-3) + ' off' === a);
+}
+
+function outsideChange(action, before, after) {
+  for (const node of new Set([...before.keys(),...after.keys()])) {
+    if (action.contains(node)) continue;
+    const a = before.get(node), b = after.get(node);
+    if (!a?.visible && !b?.visible) continue;
+    if (surfaced(a) !== surfaced(b) || ['text','open','checked','selected','pressedSignal','expanded','invalid','blocked']
+      .some(key => a?.[key] !== b?.[key])) return true;
+  }
+  return false;
+}
+
+function buttonFindings(action, target, changedControls, before, after, {formInteraction,dialogOpened,actionBefore}) {
+  const prior = before.get(action), next = after.get(action);
+  if (!prior || !next || !buttonLike(action)) return [];
+  const findings = [];
+  if (changedControls.length) {
+    const directions = new Set(changedControls.map(node => surfaced(after.get(node))));
     if (directions.size === 1) {
       const expected = String([...directions][0]);
       if (next.expanded !== expected) findings.push(finding('expanded-state', target, {
         before:prior.expanded, after:next.expanded, controls:changedControls.map(node => ({
-          target:selectorFor(node) ?? before.get(node)?.target, before:before.get(node)?.exposed ?? false, after:after.get(node)?.exposed ?? false,
+          target:selectorFor(node) ?? before.get(node)?.target, before:surfaced(before.get(node)), after:surfaced(after.get(node)),
         })),
       }));
     }
   }
-  // A changed visual toggle indicator is independent evidence. An unchanging label or
-  // aria-pressed alone cannot tell us whether activation should toggle a button.
-  if (prior.pressedSignal !== next.pressedSignal && next.pressed !== String(next.pressedSignal) &&
-      !changedControls.length && next.expanded === null && next.checked === null && next.selected === null &&
-      !action.hasAttribute('aria-current') && !action.hasAttribute('aria-haspopup')) {
+  // Infer a local toggle only from a changed self-state marker or known inverse
+  // labels for the same object. A one-shot caption (Save → Saved) isn't evidence.
+  // Don't mistake active filters, disclosures, navigation or submitters for toggles.
+  const visual = prior.pressedSignal !== next.pressedSignal;
+  const stale = !/^(?:true|false|mixed)$/.test(next.pressed ?? '') || next.pressed === prior.pressed;
+  if (!changedControls.length && !formInteraction && !dialogOpened && next.expanded === null && next.checked === null && next.selected === null &&
+      !action.hasAttribute('aria-current') && !action.hasAttribute('aria-haspopup') && !action.hasAttribute('popovertarget') &&
+      (visual ? next.pressed !== String(next.pressedSignal) : stale && (reversibleLabel(prior.content,next.content) ||
+        reversibleLabel(actionBefore.name,computeAccessibleName(action)))) && !outsideChange(action,before,after)) {
     findings.push(finding('pressed-state',target, {before:prior.pressed,after:next.pressed,
-      visualBefore:prior.pressedSignal,visualAfter:next.pressedSignal}));
+      ...(visual ? {visualBefore:prior.pressedSignal,visualAfter:next.pressedSignal} : {textBefore:prior.content,textAfter:next.content})}));
   }
   return findings;
 }
@@ -184,10 +251,14 @@ function hasHint(element, pattern) {
   return words.toLowerCase().split(/[^a-z]+/).some(word => pattern.test(word));
 }
 
-function statusCandidate(element) {
+function statusSemantics(element) {
   return element.matches('[aria-live],output,[data-status],[data-feedback],[data-notification]') ||
-    ['status','alert','log'].includes(roleOf(element)) ||
-    (!element.matches(`${BUTTONS},${FIELDS},${DIALOGS},a[href],label`) &&
+    ['status','alert','log'].includes(roleOf(element));
+}
+
+function statusCandidate(element) {
+  return statusSemantics(element) ||
+    (!element.matches(`${CONTROL_TEXT},${DIALOGS}`) &&
       hasHint(element, /^(status|feedback|notification|notice|toast|message|announcement)$/));
 }
 
@@ -215,9 +286,10 @@ function liveContext(element, before, after) {
   return null;
 }
 
-function statusFindings(before, after, excluded = new Set()) {
-  const candidates = [...after.keys()].filter(node => {
-    if (excluded.has(node) || !statusCandidate(node)) return false;
+function statusFindings(before, after, excluded, hasMutation) {
+  const eligible = [...after.keys()].filter(node => !insideControl(node) && !inSubtree(node,excluded));
+  const candidates = eligible.filter(node => {
+    if (!statusCandidate(node)) return false;
     const prior = before.get(node), next = after.get(node);
     return !!next.content && (prior?.content !== next.content || (!prior?.exposed && next.exposed));
   });
@@ -234,6 +306,14 @@ function statusFindings(before, after, excluded = new Set()) {
     if (!visible) findings.push(finding('status-hidden',next.target,observed));
     else if (!live?.effective) findings.push(finding('status-live',next.target,observed));
   }
+  if (hasMutation) for (const node of eligible) {
+    const prior = before.get(node), next = after.get(node);
+    if (!surfaced(next) || !next.text || (surfaced(prior) && prior.text === next.text) ||
+        candidates.some(region => region.contains(node))) continue;
+    const live = liveContext(node,before,after);
+    if (!live?.effective) findings.push(finding('status-live',next.target,
+      {before:prior?.text ?? '',after:next.text,visible:true,live}));
+  }
   return findings;
 }
 
@@ -246,47 +326,65 @@ function modalDialog(element) {
   return element.matches(':modal') || /^true$/i.test(attr(element,'modal') ?? '') || roleOf(element) === 'alertdialog';
 }
 
+function tabbable(node) {
+  return rendered(node) && enabled(node) && (node.tabIndex >= 0 ||
+    (!node.hasAttribute('tabindex') && node.isContentEditable && !node.parentElement?.isContentEditable)) &&
+    (!node.matches('summary') || node.parentElement?.querySelector(':scope > summary') === node);
+}
+
+function inferredDialog(element) {
+  // Position plus a newly shown focusable descendant makes an overlay candidate,
+  // not proof of modal intent. Don't reinterpret known popovers or menu widgets.
+  if (!element.childElementCount || element.matches(`html,body,${DIALOGS},[popover],[role~="menu"],[role~="listbox"],${CONTROL_TEXT}`) ||
+      element.closest(DIALOGS) || element.querySelector(DIALOGS) || !rendered(element) ||
+      !/^(?:fixed|absolute)$/.test(element.ownerDocument.defaultView.getComputedStyle(element).position)) return false;
+  return [...element.querySelectorAll('*')].some(node => tabbable(node) ||
+    (node.matches('[tabindex]') && /^[+-]?\d+$/.test(node.getAttribute('tabindex').trim()) && rendered(node) && enabled(node)));
+}
+
 function dialogTargets(element) {
   const candidates = [...element.querySelectorAll('*')];
-  const stops = candidates.filter(node => rendered(node) && enabled(node) &&
-    (node.tabIndex >= 0 || (!node.hasAttribute('tabindex') && node.isContentEditable && !node.parentElement?.isContentEditable)) &&
-    (!node.matches('summary') || node.parentElement?.querySelector(':scope > summary') === node));
+  const stops = candidates.filter(tabbable);
   const tabStops = stops.filter(node => {
     if (!node.matches('input[type="radio" i]') || !node.name) return true;
     const group = stops.filter(peer => peer.matches('input[type="radio" i]') &&
       peer.name === node.name && peer.form === node.form);
     return node === (group.find(peer => peer.checked) ?? group[0]);
   }).sort((a,b) => (a.tabIndex > 0 ? a.tabIndex : Infinity) - (b.tabIndex > 0 ? b.tabIndex : Infinity));
-  const closeControls = candidates.filter(node => node.matches(BUTTONS) && rendered(node) && enabled(node) &&
+  const closeControls = candidates.filter(node => (buttonLike(node) || node.matches(LINKS)) && rendered(node) && enabled(node) &&
     ((node.form && ['submit','image'].includes(node.type) &&
       (node.getAttribute('formmethod') ?? node.form.getAttribute('method'))?.toLowerCase() === 'dialog') ||
       ['close','request-close'].includes(node.getAttribute('command')) ||
       node.matches('[data-dismiss="modal"],[data-bs-dismiss="modal"],[data-dialog-close]') ||
-      /^(?:close|cancel|dismiss)(?:\s|$)/i.test(normalize(computeAccessibleName(node)))));
+      /^(?:close|cancel|dismiss)(?:\s|$)|^[×✕✖✗]$/i.test(normalize(computeAccessibleName(node) || node.textContent))));
   return { target:selectorFor(element), tabStops:tabStops.map(selectorFor), closeControls:closeControls.map(selectorFor) };
 }
 
 export function getDialogState(doc, selector) {
   const element = doc.querySelector(selector);
-  return element && visibleDialog(element) ? dialogTargets(element) : null;
+  return element && (visibleDialog(element) || inferredDialog(element)) ? dialogTargets(element) : null;
 }
 
-function dialogFindings(doc, action, before) {
+function dialogFindings(doc, action, before, after, hasMutation) {
   const opened = [...doc.querySelectorAll(DIALOGS)].filter(node => visibleDialog(node) &&
     (!before.get(node)?.visible || (node.localName === 'dialog' && !before.get(node)?.open)));
+  const positioned = hasMutation ? [...after].filter(([node,state]) => state.visible && !before.get(node)?.visible &&
+    inferredDialog(node)).map(([node]) => node) : [];
+  const inferred = positioned.filter(node => !positioned.some(parent => parent !== node && parent.contains(node)));
+  opened.push(...inferred);
   const findings = [];
   for (const node of opened) {
     const state = semantic(node);
     const target = selectorFor(node);
-    const observation = {...state,action,focus:activeSelector(doc)};
+    const observation = {...state,action,focus:activeSelector(doc),...(inferred.includes(node) ? {inferred:true} : {})};
     if (!normalize(state.name)) findings.push(finding('dialog-name',target,observation));
-    if (modalDialog(node) && !node.contains(doc.activeElement)) {
+    if ((modalDialog(node) || inferred.includes(node)) && !node.contains(doc.activeElement)) {
       findings.push(finding('dialog-entry',target,observation));
     }
   }
   const modals = opened.filter(modalDialog).reverse();
-  const dialog = modals.find(node => node.contains(doc.activeElement)) ?? modals[0];
-  return {findings,openedDialog:selectorFor(dialog ?? opened.at(-1)),dialog:dialog ? dialogTargets(dialog) : null};
+  const dialog = modals.find(node => node.contains(doc.activeElement)) ?? modals[0] ?? inferred.at(-1);
+  return {findings,opened,openedDialog:selectorFor(dialog ?? opened.at(-1)),dialog:dialog ? dialogTargets(dialog) : null};
 }
 
 function isField(node) {
@@ -294,12 +392,35 @@ function isField(node) {
 }
 
 function fieldState(node) {
+  const style = node.ownerDocument.defaultView.getComputedStyle(node);
   return {...semantic(node),required:Boolean(node.required || /^true$/i.test(attr(node,'required') ?? '')),
     nativeValid:node.willValidate && node.validity ? node.validity.valid : null,
-    describedBy:attr(node,'describedby'),errorMessage:attr(node,'errormessage')};
+    describedBy:attr(node,'describedby'),errorMessage:attr(node,'errormessage'),
+    visualInvalid:node.matches('[data-invalid]:not([data-invalid="false" i]),[data-error]:not([data-error="false" i])') ||
+      /(?:^|[\s_-])(?:invalid|error)(?:$|[\s_-])/i.test(node.getAttribute('class') ?? '') ||
+      (style.borderTopWidth !== '0px' && redColor(style.borderTopColor)) ||
+      (style.outlineStyle !== 'none' && redColor(style.outlineColor))};
 }
 
 const markedInvalid = value => /^(?:true|grammar|spelling)$/i.test(value ?? '');
+
+function redColor(color) {
+  const [r,g,b,alpha=1] = color.startsWith('rgb') ? (color.match(/[\d.]+/g) ?? []).map(Number) : [];
+  return alpha > 0 && r >= 80 && r - g >= 45 && r - b >= 45;
+}
+
+function nearbyFields(node, form, fields) {
+  for (let scope = node; scope && scope !== form; scope = scope.parentElement) {
+    const direct = fields.filter(row => [scope.previousElementSibling,scope.nextElementSibling]
+      .some(peer => peer?.contains(row.node)));
+    if (direct.length === 1) return direct;
+    if (scope.parentElement !== form) {
+      const wrapped = fields.filter(row => scope.parentElement?.contains(row.node));
+      if (wrapped.length) return wrapped.length === 1 ? wrapped : [];
+    }
+  }
+  return [];
+}
 
 function formResult(doc, form, action, fieldsBefore, before, after, invalidEvents, submitEvents) {
   const fields = [...new Set([...form.elements, ...form.querySelectorAll(FIELDS)])]
@@ -314,7 +435,8 @@ function formResult(doc, form, action, fieldsBefore, before, after, invalidEvent
   // by custom ARIA or HTML error nodes. Retain the observation without scoring it here.
   if (invalid.some(e => !e.defaultPrevented)) return {findings,evidence,excluded};
   const available = fields.filter(row => row.after.visible && !masked(row.node) && enabled(row.node));
-  const signalled = available.filter(row => markedInvalid(row.after.invalid) || row.after.nativeValid === false ||
+  const signalled = available.filter(row => markedInvalid(row.after.invalid) || row.after.visualInvalid ||
+    (row.after.nativeValid === false && row.before?.nativeValid !== true) ||
     invalid.some(event => event.target === row.node));
   const relations = new Map(available.map(row => [row, {
     described:idReferences(doc,row.after.describedBy), error:idReferences(doc,row.after.errorMessage),
@@ -323,23 +445,21 @@ function formResult(doc, form, action, fieldsBefore, before, after, invalidEvent
   const summaries = [];
   for (const [node, state] of after) {
     const prior = before.get(node);
-    if (!state.content || !exposedMessage(node,after) || (prior?.exposed && prior.content === state.content)) continue;
+    if (!state.content || !state.visible || (prior?.visible && prior.content === state.content) || insideControl(node)) continue;
     const linked = available.filter(row => {
       const {described,error} = relations.get(row);
       return error.includes(node) || (signalled.includes(row) && described.includes(node));
     });
     const errorHint = node.hasAttribute('data-error') || hasHint(node,/^(?:error|errors|invalid|violations)$/);
     const formAlert = roleOf(node) === 'alert' && signalled.length > 0;
-    if (!linked.length && (!form.contains(node) || (!errorHint && !formAlert) ||
-        node.matches(`${FIELDS},${BUTTONS},label`) || node.querySelector(FIELDS))) continue;
-    let owners = linked;
-    if (!owners.length) {
-      for (let parent = node.parentElement; parent && parent !== form; parent = parent.parentElement) {
-        const nearby = available.filter(row => parent.contains(row.node));
-        if (nearby.length === 1) owners = nearby;
-        if (nearby.length) break;
-      }
-    }
+    const nearby = form.contains(node) ? nearbyFields(node,form,available) : [];
+    const localInvalid = nearby.some(row => signalled.includes(row));
+    // Colour alone is not an error signal; pair it with a nearby invalid field.
+    const styled = localInvalid && Boolean(state.text) && redColor(doc.defaultView.getComputedStyle(node).color);
+    if (!linked.length && (!form.contains(node) || node.querySelector(FIELDS) ||
+        (!formAlert && !(errorHint && signalled.length) && !styled &&
+          !(localInvalid && !prior?.visible && state.text && !statusCandidate(node))))) continue;
+    let owners = linked.length ? linked : nearby.filter(row => signalled.includes(row));
     if (!owners.length && signalled.length === 1) owners = signalled;
     if (!owners.length && available.length === 1) owners = available;
     for (const row of owners) messages.get(row).push(node);
@@ -348,6 +468,7 @@ function formResult(doc, form, action, fieldsBefore, before, after, invalidEvent
   }
   const failed = available.filter(row => messages.get(row).length ||
     (markedInvalid(row.after.invalid) && row.before?.invalid !== row.after.invalid) ||
+    (row.after.visualInvalid && !row.before?.visualInvalid) ||
     invalid.some(event => event.target === row.node));
   const focus = doc.activeElement;
   for (const row of failed) {
@@ -377,7 +498,7 @@ export function beginProbe(doc, selector) {
   const focusBefore = activeSelector(doc);
   const actionBefore = semantic(action);
   const originalControls = idReferences(doc,attr(action,'controls'));
-  const customButton = actionBefore.role === 'button' && !action.matches(NATIVE_BUTTON);
+  const customButton = !action.matches(NATIVE_BUTTON) && buttonLike(action);
   const fieldsBefore = new Map([...before.keys()].filter(isField).map(node => [node,fieldState(node)]));
   const invalidEvents = [], submitEvents = [], focusTrace = [];
   const onInvalid = event => invalidEvents.push(event);
@@ -412,9 +533,18 @@ export function beginProbe(doc, selector) {
       row.property !== 'visible' && row.property !== 'exposed');
     const form = submitEvents.at(-1)?.target ?? invalidEvents.at(-1)?.target.form ?? action.form ?? action.closest('form');
     const formState = form ? formResult(doc,form,target,fieldsBefore,before,after,invalidEvents,submitEvents) : null;
-    const dialogState = dialogFindings(doc,target,before);
-    const findings = [...buttonFindings(action,target,originalControls,before,after,changes.length > 0), ...dialogState.findings,
-      ...(formState?.findings ?? []), ...statusFindings(before,after,formState?.excluded)];
+    const formInteraction = submitEvents.length > 0 || invalidEvents.length > 0 ||
+      (action.form && ['submit','image','reset'].includes(action.type));
+    const dialogState = dialogFindings(doc,target,before,after,records.length > 0);
+    const excluded = new Set([...dialogState.opened,...(formState?.excluded ?? [])]);
+    for (const [node,state] of after) {
+      if (state.open && !before.get(node)?.open && node.matches('details,[popover]')) excluded.add(node);
+    }
+    const panels = changes.length ? disclosureChanges(action,originalControls,before,after,excluded,formInteraction) : [];
+    for (const panel of panels) excluded.add(panel);
+    const findings = [...buttonFindings(action,target,panels,before,after,
+      {formInteraction,dialogOpened:dialogState.opened.length > 0,actionBefore}), ...dialogState.findings,
+      ...(formState?.findings ?? []), ...statusFindings(before,after,excluded,records.length > 0)];
     const evidence = {target,customButton,changed:changes.length > 0,changes,stateChanges,form:formState?.evidence ?? null,
       focus:{before:focusBefore,after:activeSelector(doc),trace:focusTrace}, action:{before:actionBefore,after:semantic(action)},
       mutations:describeMutations(records,before)};

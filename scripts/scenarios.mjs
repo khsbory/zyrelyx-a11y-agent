@@ -4,9 +4,105 @@ const timeout=3000;
 const evaluationTimeout=6000;
 const settleMs=120;
 const probeLimit=24;
+const formTargetLimit=8;
 const defaultPrefix='/fixtures/';
 const collectors=new Set(['/collector.js','/dom-accessibility.js','/axe.min.js']);
 const assetKinds=new Set(['script','stylesheet','image','font']);
+
+// Runs inside the fresh sandboxed fixture. Never return values, patterns, or field names.
+function prepareForm({target,mode}) {
+  const action=document.querySelector(target);
+  const form=action?.form ?? action?.closest('form');
+  if (!form || action.type==='reset' || !action.matches('button,input:is([type="submit" i],[type="image" i],[type="button" i]),[role~="button"]')) return null;
+  if (form.elements.length>24) return {status:'skipped',reason:'field-limit',fields:[]};
+  const controls=[...form.elements];
+  const avoided=node=>['password','file'].includes(node.type) || (node.type!=='hidden' &&
+    /(?:^|\s)(?:username|current-password|new-password|one-time-code|webauthn|cc-)/i.test(node.getAttribute('autocomplete') ?? ''));
+  const constraintsOf=node=>[
+    ...(node.required ? ['valueMissing'] : []),
+    ...(node.localName==='input' && /^(?:text|search|tel|url|email|password)$/.test(node.type) && node.hasAttribute('pattern') ? ['patternMismatch'] : []),
+    ...(node.localName==='input' && ['email','url'].includes(node.type) ? ['typeMismatch'] : []),
+  ];
+  const fields=controls.map((node,index)=>({node,index,constraints:constraintsOf(node)}))
+    .filter(({node,constraints})=>node.willValidate && constraints.length);
+  if (!fields.length) return null;
+  const shape=({node,index,constraints})=>({index,type:node.type,constraints});
+  const flagsOf=(node,constraints)=>constraints.filter(flag=>node.validity[flag]);
+  const sensitive=controls.some(avoided);
+  if (mode==='blank') {
+    const blank=fields.every(({node})=>!avoided(node) && (['checkbox','radio'].includes(node.type) ? !node.checked : !node.value));
+    return {status:'probed',mode:blank?'blank':'initial',sensitive,fields:fields.map(field=>({...shape(field),violations:flagsOf(field.node,field.constraints)}))};
+  }
+  if (sensitive) return {status:'skipped',reason:'sensitive-or-file-control',fields:fields.map(shape)};
+
+  // Small regular subset: single ASCII classes, common escapes, separators,
+  // and short repeats. Never copy arbitrary literal strings from fixture patterns.
+  function fromPattern(pattern) {
+    if (!pattern || pattern.length>96) return null;
+    let rest=pattern.replace(/^\^|\$$/g,''), sample='';
+    while (rest) {
+      const token=/^(\[[A-Za-z0-9-]+\]|\\[dws.-]|[-_./:])(?:\{(\d{1,2})(?:,\d{0,2})?\}|([+*?]))?/.exec(rest);
+      if (!token) return null;
+      const [,atom,count,repeat]=token;
+      let char=({'\\d':'0','\\w':'a','\\s':' ','\\.':'.','\\-':'-'})[atom] ?? atom;
+      if (atom.startsWith('[')) {
+        try {
+          const matches=new RegExp(atom,'v');
+          char=[...'Aa0Bb1Cc2Zz9DEFGHIJKLMNOPQRSTUVWXYdefghijklmnopqrstuvwxy345678-'].find(value=>matches.test(value));
+        } catch { return null; }
+      }
+      const n=count===undefined ? (repeat==='*' || repeat==='?' ? 0 : 1) : Number(count);
+      if (char===undefined || sample.length+n>32) return null;
+      sample+=char.repeat(n);
+      rest=rest.slice(token[0].length);
+    }
+    return sample;
+  }
+
+  function pick({node,constraints}) {
+    if (!(node.localName==='textarea' || (node.localName==='input' &&
+      /^(?:text|search|tel|email|url|number|date|month|week|time|datetime-local)$/.test(node.type)))) return {reason:'unsupported-control'};
+    const sample=document.createElement(node.localName);
+    for (const attr of ['type','required','pattern','multiple','min','max','step','minlength','maxlength'])
+      if (node.hasAttribute(attr)) sample.setAttribute(attr,node.getAttribute(attr));
+    const typed=({email:'probe@example.invalid',url:'https://example.invalid/',number:'1',date:'2000-01-01',
+      month:'2000-01',week:'2000-W01',time:'12:00','datetime-local':'2000-01-01T12:00'})[node.type];
+    const constructed=fromPattern(node.getAttribute('pattern'));
+    const sized='a'.repeat(Math.min(32,Math.max(1,node.minLength)));
+    let best=null;
+    for (const value of new Set([constructed,typed,'sample','Aa0','00000','12345','000-000-0000','A','0','!',sized,''])) {
+      if (value==null || (value && ((node.maxLength>=0 && value.length>node.maxLength) || value.length<node.minLength))) continue;
+      sample.value=value;
+      if (sample.value!==value) continue; // Do not confuse sanitization to empty with type mismatch.
+      if (mode==='valid' && sample.validity.valid && value) return {value};
+      const violations=flagsOf(sample,constraints);
+      const score=violations.reduce((total,flag)=>total+(flag==='valueMissing'?1:2),0);
+      if (mode==='invalid' && score>(best?.score ?? 0)) best={value,score};
+    }
+    return best ?? {reason:mode==='valid'?'no-valid-sample':'no-invalid-sample'};
+  }
+
+  const plan=fields.map(field=>({...field,...pick(field)}));
+  const describe=field=>({...shape(field),...(field.reason ? {reason:field.reason} :
+    {violations:flagsOf(field.node,field.constraints),unexercised:mode==='invalid' ?
+      field.constraints.filter(flag=>!field.node.validity[flag]) : []})});
+  const report=(status,reason)=>({status,...(reason ? {reason} : {}),fields:plan.map(describe)});
+  if (mode==='valid' && plan.some(field=>field.reason)) return report('skipped','incomplete-valid-sample');
+  const writes=plan.filter(field=>!field.reason);
+  if (!writes.length) return report('skipped','no-synthetic-sample');
+  for (const {node,value} of writes) node.value=value;
+  for (const {node} of writes) {
+    node.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+    node.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  // Page listeners can rewrite values or constraints. Recheck live validity
+  // without firing invalid events (unlike checkValidity/reportValidity).
+  if (writes.some(({node,value})=>node.form!==form || !node.willValidate || node.value!==value) ||
+      (mode==='valid' && [...form.elements].some(node=>node.willValidate && !node.validity.valid)) ||
+      (mode==='invalid' && !writes.some(({node,constraints})=>flagsOf(node,constraints).length)))
+    return report('skipped','live-state-mismatch');
+  return report('probed');
+}
 
 async function bounded(promise) {
   let timer;
@@ -65,13 +161,49 @@ async function fresh(browser, origin, path, prepare, observe) {
       switch (op) {
         case 'snapshot': return collector.snapshotFixture(doc);
         case 'targets': return collector.actionTargets(doc);
-        case 'begin': window.__fixproofProbe={probe:collector.beginProbe(doc,arg),dialogs:new Set(visibleDialogs())}; break;
-        case 'end': {
-          const {probe,dialogs}=window.__fixproofProbe;
-          try { return {...probe.end(),openedDialog:visibleDialogs().some(dialog=>!dialogs.has(dialog))}; }
-          finally { delete window.__fixproofProbe; }
+        case 'begin': {
+          const {target,formProbe}=arg;
+          const probe=collector.beginProbe(doc,target);
+          const action=doc.querySelector(target);
+          const form=formProbe && ['submit','image'].includes(action.type) ? action.form : null;
+          let click, submitted=false, invalid=false;
+          const onClick=event=>{ if (event.composedPath().includes(action)) click=event; };
+          const onSubmit=event=>{ if (event.target===form) submitted=true; };
+          const onInvalid=event=>{ if (event.target.form===form) invalid=true; };
+          if (form) {
+            doc.addEventListener('click',onClick,true);
+            doc.addEventListener('submit',onSubmit,true);
+            doc.addEventListener('invalid',onInvalid,true);
+          }
+          window.__fixproofProbe={probe,dialogs:new Set(visibleDialogs()),release() {
+            doc.removeEventListener('click',onClick,true);
+            doc.removeEventListener('submit',onSubmit,true);
+            doc.removeEventListener('invalid',onInvalid,true);
+          }, submission() {
+            if (submitted) return 'observed-submit';
+            if (invalid) return 'observed-native-validation';
+            if (!form || !click || click.defaultPrevented || action.form!==form) return null;
+            if (!form.noValidate && !action.formNoValidate && [...form.elements].some(node=>node.willValidate && !node.validity.valid))
+              return 'native-validation-unobserved';
+            // This sandbox disallows native submission before Chromium can emit
+            // submit. Dispatch only the inert event for scripted handlers; do not
+            // call submit/requestSubmit or emulate a native validation popup.
+            form.dispatchEvent(new doc.defaultView.SubmitEvent('submit',{bubbles:true,cancelable:true,submitter:action}));
+            return 'synthetic-submit';
+          }};
+          break;
         }
-        case 'abort': window.__fixproofProbe?.probe.abort(); delete window.__fixproofProbe; break;
+        case 'submission': return window.__fixproofProbe.submission();
+        case 'end': {
+          const {probe,dialogs,release}=window.__fixproofProbe;
+          try {
+            const result=probe.end();
+            return Object.hasOwn(result,'openedDialog') ? result :
+              {...result,openedDialog:visibleDialogs().some(dialog=>!dialogs.has(dialog))};
+          }
+          finally { release(); delete window.__fixproofProbe; }
+        }
+        case 'abort': window.__fixproofProbe?.release(); window.__fixproofProbe?.probe.abort(); delete window.__fixproofProbe; break;
         case 'compare': return collector.compareActivation(...arg);
         case 'focus': {
           const dialog=doc.querySelector(arg);
@@ -148,15 +280,24 @@ export async function runFixture(page,base,key,{fixture,prepare,external=fixture
   const findings=[...pre.findings];
   const observations=[];
   const axe=[{state:'initial',violations:pre.axe}];
+  const forms=[];
+  let formTargets=0;
   for (const target of targets.slice(0,probeLimit)) {
-    const probe=(activation,pointer)=>withFresh(async state=>{
+    const probe=(activation,pointer,mode='blank')=>withFresh(async state=>{
       const {page,frame,call}=state;
       const node=frame.locator(target);
-      await call('begin',target);
-      let result;
+      const form=await bounded(frame.evaluate(prepareForm,{target,mode}));
+      if (mode!=='blank' && form?.status!=='probed') {
+        forms.push({target,mode,...(form ?? {status:'skipped',reason:'form-target-changed',fields:[]})});
+        return null;
+      }
+      const observeSubmission=form?.status==='probed' && !form.sensitive;
+      await call('begin',{target,formProbe:observeSubmission});
+      let result,formSubmission;
       try {
         if (activation==='pointer') await node.click();
         else { await node.focus(); await page.keyboard.press(activation); }
+        if (observeSubmission) formSubmission=await call('submission');
         await new Promise(resolve=>setTimeout(resolve,settleMs));
         result=await call('end');
       } finally { if (!result) await call('abort').catch(()=>{}); }
@@ -168,8 +309,11 @@ export async function runFixture(page,base,key,{fixture,prepare,external=fixture
         result.dialogObservations=dialog.observations;
       }
       findings.push(...result.findings);
-      observations.push({action:activation,target,evidence:result.evidence,dialog:result.dialog,dialogObservations:result.dialogObservations});
-      return result;
+      const formMode=form?.mode ?? mode;
+      if (form && activation==='pointer') forms.push({target,...form,mode:formMode,submission:formSubmission});
+      observations.push({action:activation,target,evidence:result.evidence,dialog:result.dialog,dialogObservations:result.dialogObservations,
+        ...(form ? {formMode,formInputs:form.fields,formSubmission} : {})});
+      return {...result,formProbe:form};
     });
     const pointer=await probe('pointer');
     const enter=await probe('Enter',pointer);
@@ -177,11 +321,21 @@ export async function runFixture(page,base,key,{fixture,prepare,external=fixture
       const space=await probe('Space',pointer);
       if (space.activationFinding) findings.push(enter.activationFinding);
     }
+    if (pointer.formProbe) {
+      if (pointer.formProbe.status==='probed' && formTargets<formTargetLimit) {
+        formTargets++;
+        await probe('pointer',null,'invalid');
+        await probe('pointer',null,'valid');
+      } else {
+        for (const mode of ['invalid','valid']) forms.push({target,mode,status:'skipped',reason:pointer.formProbe.reason ?? 'form-target-limit',fields:[]});
+      }
+    }
   }
   const unique=new Map();
   for (const row of findings) {
     const id=JSON.stringify([row.check,row.target]);
     if (!unique.has(id)) unique.set(id,row);
   }
-  return {key,findings:[...unique.values()],observations,axe,initial:pre.elements,coverage:{candidates:targets.length,probed:Math.min(targets.length,probeLimit),settleMs}};
+  return {key,findings:[...unique.values()],observations,axe,initial:pre.elements,
+    coverage:{candidates:targets.length,probed:Math.min(targets.length,probeLimit),settleMs,formTargetLimit,forms}};
 }
