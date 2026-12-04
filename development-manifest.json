@@ -1,0 +1,52 @@
+{
+  "version": 2,
+  "scope": "Development only. Maps the 16 seeded defects in manifest.json to exact (check, CSS target) pairs without modifying the fixtures. It is not held-out evidence.",
+  "pages": {
+    "form": {
+      "fixture": "form.html",
+      "defects": [
+        { "check": "field-name", "target": "#email" },
+        { "check": "error-focus", "target": "#email" },
+        { "check": "error-description", "target": "#email" },
+        { "check": "invalid-state", "target": "#email" }
+      ],
+      "axeMap": [{ "rule": "label", "target": "#email", "check": "field-name" }]
+    },
+    "modal": {
+      "fixture": "modal.html",
+      "defects": [
+        { "check": "dialog-name", "target": "#preferences" },
+        { "check": "dialog-entry", "target": "#preferences" },
+        { "check": "dialog-trap", "target": "#preferences" },
+        { "check": "dialog-return", "target": "#preferences" }
+      ],
+      "axeMap": [{ "rule": "aria-dialog-name", "target": "#preferences", "check": "dialog-name" }]
+    },
+    "controls": {
+      "fixture": "controls.html",
+      "defects": [
+        { "check": "meaningless-name", "target": "#account-menu" },
+        { "check": "expanded-state", "target": "#account-menu" },
+        { "check": "keyboard-toggle", "target": "#filter" },
+        { "check": "pressed-state", "target": "#bold" }
+      ]
+    },
+    "alerts": {
+      "fixture": "alerts.html",
+      "defects": [
+        { "check": "status-live", "target": "#save-result" },
+        { "check": "status-live", "target": "#connect-result", "note": "Legacy urgent-live; no live semantics on this separate node." },
+        { "check": "status-update", "target": "#upload-result", "note": "Legacy stale status; without an observed change the blind collector cannot infer an intended update. Keep as a miss." },
+        { "check": "status-hidden", "target": "#cart-result" }
+      ]
+    },
+    "control": {
+      "fixture": "control.html",
+      "defects": [],
+      "axeMap": [
+        { "rule": "label", "target": "#email", "check": "field-name" },
+        { "rule": "aria-dialog-name", "target": "#preferences", "check": "dialog-name" }
+      ]
+    }
+  }
+}
