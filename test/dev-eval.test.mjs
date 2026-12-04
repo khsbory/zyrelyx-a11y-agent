@@ -147,7 +147,7 @@ test('multiple repair groups on one page retain their own provider receipts and 
   assert.equal(complete.repairTotals.taskRecovered,0);
 });
 
-test('an incomplete form can repair a grounded name without claiming task recovery',async t=>{
+test('after repeated malformed diagnosis an incomplete form still repairs its grounded rule finding',async t=>{
   const {runEvaluation}=await import('../scripts/eval.mjs');
   const scratch=await workspace(t),fixtures=resolve(scratch,'fixtures');
   await mkdir(fixtures);
@@ -156,7 +156,8 @@ test('an incomplete form can repair a grounded name without claiming task recove
   const finding={check:'field-name',target:'#mail'}, manifest=resolve(scratch,'manifest.json');
   await writeFile(manifest,JSON.stringify({version:2,pages:{form:{fixture:'form.html',defects:[finding]}}}));
   const env={LOCALAPPDATA:scratch,FIXPROOF_TRUSTED_SYNTHETIC_EXTERNAL:'1',FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-form',
-    FIXPROOF_DAILY_CALL_LIMIT:'2',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
+    FIXPROOF_DAILY_CALL_LIMIT:'9',FIXPROOF_LOCAL_BUDGET_CAP:'3',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
+  const requests=[];
   const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
     '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
     assert.equal(url,'https://provider.invalid/v1/chat/completions');
@@ -164,22 +165,39 @@ test('an incomplete form can repair a grounded name without claiming task recove
     const payload=JSON.parse(messages[1].content);
     let answer;
     if(response_format.json_schema.name==='fixproof_repair'){
+      requests.push('repair');
       assert.equal(payload.kind,'form');
       assert.deepEqual(payload.evidence.findings,[finding]);
       assert.equal(payload.task.valid,null);
       answer={operations:[{op:'linkLabel',target:'#mail',related:payload.evidence.nodes.find(row=>row.purposes.includes('label')).selector,value:null}]};
     } else {
-      answer={steps:[],hypotheses:[{...finding,severity:2,quote:'"name":""',evidenceId:payload.evidence.find(row=>row.target==='#mail'&&row.vector).id}]};
+      requests.push('diagnosis');
+      answer={steps:'invalid envelope',hypotheses:[{...finding,severity:2,quote:'not in the evidence',evidenceId:payload.evidence.find(row=>row.target==='#mail'&&row.vector).id}]};
     }
     return new Response(JSON.stringify({model:'offline-form',choices:[{message:{content:JSON.stringify(answer)}}]}));
   }});
   const [,page,complete]=(await readFile(result.path,'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(result.ok,true);
+  assert.deepEqual(requests,['diagnosis','diagnosis','repair']);
+  assert.equal(page.agent.diagnosticMode,'rules-fallback');
+  assert.deepEqual(page.agent.errors,['MODEL_SCHEMA','MODEL_SCHEMA']);
+  assert.equal(page.agent.confirmed[0].provenance.source,'rules');
+  assert.equal(page.agentMetrics.accurate,null);
+  assert.equal(complete.rulesFallbackPages,1);
+  assert.equal(complete.agentTotals.pagesAvailable,0);
+  assert.equal(complete.agentTotals.verified,0);
+  assert.equal(complete.repairTotals.verified,1);
   assert.equal(page.repair.verified,true,JSON.stringify(page.repair.pairStatuses));
   assert.equal(page.repair.taskRecovered,false);
   assert.equal(page.repair.recoveredTaskCount,0);
   assert.equal(page.repair.attempts[0].gap,'FORM_ERROR_SOURCE_UNGROUNDED');
   assert.equal(complete.repairTotals.taskRecovered,0);
+  const capped=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'capped.jsonl'),
+    '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async()=>assert.fail('shared cap must deny dispatch')});
+  const [,cappedPage]=(await readFile(capped.path,'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(capped.ok,false);
+  assert.deepEqual(cappedPage.agent.errors,['MODEL_BUDGET_EXHAUSTED']);
+  assert.equal(cappedPage.agent.diagnosticMode,undefined);
 });
 
 test('development live evaluator records only confirmed repaired pairs using the shared transport',async t => {

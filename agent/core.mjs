@@ -49,10 +49,12 @@ function getAllowedSteps(evidence) {
   }
   return [...steps.values()];
 }
-function decode(output,evidence,allowedSteps) {
+function decode(output,evidence,allowedSteps,salvage=false) {
   let packet;
   try {packet=JSON.parse(output);}catch{throw new Error('MODEL_SCHEMA');}
-  if(!sameKeys(packet,['hypotheses','steps'])||!Array.isArray(packet.hypotheses)||!Array.isArray(packet.steps)||packet.hypotheses.length>12||packet.steps.length>5) throw new Error('MODEL_SCHEMA');
+  const valid=sameKeys(packet,['hypotheses','steps'])&&Array.isArray(packet.hypotheses)&&Array.isArray(packet.steps)&&packet.hypotheses.length<=12&&packet.steps.length<=5;
+  if(!valid&&!salvage)throw new Error('MODEL_SCHEMA');
+  if(!valid)packet={hypotheses:Array.isArray(packet?.hypotheses)?packet.hypotheses.slice(0,12):[],steps:Array.isArray(packet?.steps)?packet.steps.slice(0,5):[]};
   const index=new Map(evidence.map(r=>[r.id,r]));
   const allowed=new Set(allowedSteps.map(stepKey));
   const rows=h=>[h?.target,h?.dialog?.target,...(h?.changes??[]).map(x=>x.target),...(h?.fields??[]).map(x=>x.target)];
@@ -82,29 +84,60 @@ export async function mockProvider({evidence}) {
   const row=evidence.find(r=>r.vector?.visible && r.vector.role==='textbox' && r.vector.name==='');
   return JSON.stringify({hypotheses:row?[{target:row.target,check:'field-name',severity:4,evidenceId:row.id,quote:'"name":""'}]:[],steps:[]});
 }
-export async function runAgent({raw,rubric,provider,reprobe}) {
+export async function runAgent({raw,rubric,provider,reprobe,schemaFallback=false}) {
   const evidence=getEvidence(raw);
   const allowedSteps=getAllowedSteps(evidence);
-  let packet,feedback=[],received=false,returnedSteps=0;
+  let packet,recovered,feedback=[],received=false,returnedSteps=0,strictComplete=false;
+  const merge=(a,b,key,n)=>[...new Map([...b,...a].map(o=>[key(o),o])).values()].slice(0,n);
+  const mergePackets=(a,b)=>({hypotheses:merge(a?.hypotheses??[],b.hypotheses,idOf,12),steps:merge(a?.steps??[],b.steps,stepKey,5)});
   const errors=[],stepRejections=[],hypothesisRejections=[];
   for(let attempt=0;attempt<2;attempt++){
+    let response;
     try {
-      const response=await provider({evidence,rubric,allowedSteps,feedback,previous:feedback.length?received:undefined});
+      response=await provider({evidence,rubric,allowedSteps,feedback,previous:feedback.length?received:undefined});
       if(typeof response!=='string'||response.length>25000)throw new Error('MODEL_SCHEMA');
       const next=decode(response,evidence,allowedSteps);
       received=response;
-      const merge=(a,b,key,n)=>[...new Map([...b,...a].map(o=>[key(o),o])).values()].slice(0,n);
-      packet=packet?{hypotheses:merge(packet.hypotheses,next.hypotheses,idOf,12),steps:merge(packet.steps,next.steps,stepKey,5)}:{hypotheses:next.hypotheses,steps:next.steps};
+      packet=mergePackets(packet,next);
       stepRejections.push(...next.stepRejections.map(row=>({attempt:attempt+1,...row})));
       hypothesisRejections.push(...next.rejected.map(row=>({attempt:attempt+1,...row})));
       returnedSteps+=next.returnedSteps;
       if(next.stepRejections.length)errors.push('MODEL_STEP_DENIED');
-      if(!next.rejected.length)break;
+      if(!next.rejected.length){strictComplete=true;break;}
       errors.push('MODEL_SCHEMA_OR_UNGROUNDED');feedback=next.rejected;
-    } catch(e){const code=typeof e?.message==='string' && /^MODEL_[A-Z_]+$/.test(e.message)?e.message:'MODEL_ERROR'; errors.push(code);if(!['MODEL_SCHEMA','MODEL_TIMEOUT','MODEL_RATE_LIMIT'].includes(code))break;}
+    } catch(e){
+      const code=typeof e?.message==='string' && /^MODEL_[A-Z_]+$/.test(e.message)?e.message:'MODEL_ERROR';
+      errors.push(code);
+      if(schemaFallback&&code==='MODEL_SCHEMA'&&typeof response==='string'&&response.length<=25000){
+        let next;
+        try {next=decode(response,evidence,allowedSteps,true);}catch { /* non-JSON has no recoverable items */ }
+        if(next){
+          recovered=mergePackets(recovered,next);
+          returnedSteps+=next.returnedSteps;
+          stepRejections.push(...next.stepRejections.map(row=>({attempt:attempt+1,...row})));
+          hypothesisRejections.push(...next.rejected.map(row=>({attempt:attempt+1,...row})));
+        }
+      }
+      if(!['MODEL_SCHEMA','MODEL_TIMEOUT','MODEL_RATE_LIMIT'].includes(code))break;
+    }
   }
   const counts={allowedSteps,returnedSteps,rejectedSteps:stepRejections.length,rejectedHypotheses:hypothesisRejections.length,
     stepRejections,hypothesisRejections};
+  const additions=(strict,others,key,limit)=>others.filter(row=>!strict.some(existing=>key(existing)===key(row))).slice(0,limit-strict.length);
+  const schemaRetryFailed=schemaFallback&&!strictComplete&&['MODEL_SCHEMA','MODEL_SCHEMA_OR_UNGROUNDED'].includes(errors.at(-1));
+  let salvaged=false;
+  if(schemaRetryFailed&&recovered){
+    const hypotheses=additions(packet?.hypotheses??[],recovered.hypotheses,idOf,12);
+    const steps=additions(packet?.steps??[],recovered.steps,stepKey,5);
+    salvaged=Boolean(hypotheses.length||steps.length);
+    if(salvaged)packet={hypotheses:[...(packet?.hypotheses??[]),...hypotheses],steps:[...(packet?.steps??[]),...steps]};
+  }
+  if(schemaRetryFailed&&!packet?.hypotheses.length&&!packet?.steps.length){
+    const findings=(raw.findings??[]).filter(row=>checks.includes(row?.check)&&selector(row.target));
+    const confirmed=[...new Map(findings.map(row=>[idOf(row),row])).values()].map(({check,target,observed})=>
+      ({check,target,observed:observed??null,provenance:{source:'rules'},verified:false,taskRecovered:false}));
+    return {status:'ok',diagnosticMode:'rules-fallback',evidence,errors,...counts,hypotheses:[],steps:[],confirmed,unconfirmed:[]};
+  }
   if(!packet)return {status:'unavailable',evidence,errors,...counts,hypotheses:[],steps:[],confirmed:[],unconfirmed:[]};
   const rechecks=packet.hypotheses.length||packet.steps.length?await reprobe(packet):[];
   const original=new Set((raw.findings??[]).map(idOf));
@@ -122,7 +155,7 @@ export async function runAgent({raw,rubric,provider,reprobe}) {
     const f=observed.get(idOf(h));
     return {...h,observed:f.observed??null,...(f.provenance?{provenance:f.provenance}:{}),verified:false,taskRecovered:false};
   });
-  return {status:'ok',evidence,errors,...counts,...packet,confirmed,unconfirmed:packet.hypotheses.filter(h=>!observed.has(idOf(h)))};
+  return {status:'ok',...(salvaged?{diagnosticMode:'schema-salvaged'}:{}),evidence,errors,...counts,...packet,confirmed,unconfirmed:packet.hypotheses.filter(h=>!observed.has(idOf(h)))};
 }
 export function openAIProvider({env=process.env,reserve,fetcher=globalThis.fetch,onResponse}={}) {
   const key=env.FIXPROOF_MODEL_API_KEY;

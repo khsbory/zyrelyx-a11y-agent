@@ -70,7 +70,10 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
     repairMode==='mock'?'MOCK_SMOKE_ONLY':fetcher!==globalThis.fetch?'INJECTED_TRANSPORT':
       development?'DEVELOPMENT_DATASET':'EXTERNAL_PROVENANCE_UNVERIFIED'}:{};
   const cacheRoot=env.LOCALAPPDATA ? resolve(env.LOCALAPPDATA,'hermes','cache','scratch') : resolve(root,'evidence');
-  const reserve=localReserve(cacheRoot);
+  const reserveLocal=localReserve(cacheRoot);
+  const localCap=env.FIXPROOF_LOCAL_BUDGET_CAP===undefined?100:Number(env.FIXPROOF_LOCAL_BUDGET_CAP);
+  if(!Number.isInteger(localCap)||localCap<1||localCap>100)throw new Error('MODEL_BUDGET_GATE_REQUIRED');
+  const reserve=cap=>reserveLocal(Math.min(localCap,cap));
   const provider=mode==='mock'?mockProvider:mode==='live'?openAIProvider({env,reserve,fetcher}):null;
   const repairResponses=[];
   const liveRepairProvider=repairMode==='live'?makeRepairProvider({env,reserve,fetcher,onResponse:row=>repairResponses.push(row)}):null;
@@ -98,6 +101,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
   const totals={collector:{expected:0,detected:0,falsePositives:0},baseline:{expected:0,detected:0,falsePositives:0}};
   if(mode) totals.hybrid={expected:0,detected:0,falsePositives:0};
   const agentTotals={pagesAvailable:0,accurate:0,falsePositives:0,classificationMismatch:0,verified:0,taskRecovered:0};
+  let rulesFallbackPages=0;
   const probeTotals=emptyProbeTotals();
   const repairTotals={expected:0,recorded:0,verified:0,taskRecovered:0,providerResponses:0,confirmedPairs:0,pairStatuses:{},reasons:{}};
   let verifiedManifestPairs=0;
@@ -139,7 +143,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
         raw=await runFixture(page,server.url,key,{fixture,external:!development});
         if(mode){
           let recheckRaw;
-          agent=await runAgent({raw,rubric,provider,reprobe:async({steps})=>{
+          agent=await runAgent({raw,rubric,provider,schemaFallback:mode==='live',reprobe:async({steps})=>{
             const fresh=await runFixture(page,server.url,key,{fixture,external:!development,requested:steps,corroborate:true});
             const receipts=fresh.performed;
             const performed=receipts.filter(row=>row.action!==undefined);
@@ -165,8 +169,13 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
           agentMetrics=scorer.agentScore(key,agent);
           if(repair&&agentMetrics.status==='ok') agentMetrics.taskRecovered=repair.recoveredTaskCount;
           if(agentMetrics.status==='ok'){
-            agentTotals.pagesAvailable++;
-            for(const metric of ['accurate','falsePositives','classificationMismatch','verified','taskRecovered'])agentTotals[metric]+=agentMetrics[metric];
+            if(agent.diagnosticMode==='rules-fallback'){
+              rulesFallbackPages++;
+              Object.assign(agentMetrics,{accurate:null,falsePositives:null,classificationMismatch:null});
+            }else{
+              agentTotals.pagesAvailable++;
+              for(const metric of ['accurate','falsePositives','classificationMismatch','verified','taskRecovered'])agentTotals[metric]+=agentMetrics[metric];
+            }
           }
         }
         score=scorer.score(key,raw,agent);
@@ -204,7 +213,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
       }
       for (const [arm,values] of Object.entries(totals)) for (const metric of Object.keys(values)) values[metric]+=score[arm][metric];
       recorded++;
-      onLine(`${key} collector=${score.collector.detected}/${score.collector.expected} axe=${score.baseline.detected}/${score.baseline.expected}${mode?` hybrid=${score.hybrid.detected}/${score.hybrid.expected} agent-${mode}=${agentMetrics.accurate??'unavailable'} fp=${agentMetrics.falsePositives??'unavailable'} verified=${agentMetrics.verified??'unavailable'} taskRecovered=${agentMetrics.taskRecovered??'unavailable'} steps=${pageProbes.executed}/${pageProbes.accepted} denied=${agent.rejectedSteps} errors=${agent.errors.join(',')||'-'}${mode==='mock'?' (smoke only)':''}`:''}${repair?` repair-${repairMode}=${repair.status} (${repair.reason})`:''}`);
+      onLine(`${key} collector=${score.collector.detected}/${score.collector.expected} axe=${score.baseline.detected}/${score.baseline.expected}${mode?` hybrid=${score.hybrid.detected}/${score.hybrid.expected} agent-${mode}=${agent.diagnosticMode==='rules-fallback'?'rules-fallback':agentMetrics.accurate??'unavailable'} fp=${agentMetrics.falsePositives??'n/a'} verified=${agentMetrics.verified??'unavailable'} taskRecovered=${agentMetrics.taskRecovered??'unavailable'} steps=${pageProbes.executed}/${pageProbes.accepted} denied=${agent.rejectedSteps} errors=${agent.errors.join(',')||'-'}${mode==='mock'?' (smoke only)':''}`:''}${repair?` repair-${repairMode}=${repair.status} (${repair.reason})`:''}`);
     }
     let sourceIntegrity='verified';
     try {
@@ -215,9 +224,9 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
       }
     } catch { sourceIntegrity='failed'; }
     const repairRollup=repairMode?{...summarizeRepairs(repairs,scorer.plan.length),verifiedManifestPairs}:null;
-    const ok=recorded===scorer.plan.length&&(!mode||agentTotals.pagesAvailable===scorer.plan.length)&&
+    const ok=recorded===scorer.plan.length&&(!mode||agentTotals.pagesAvailable+rulesFallbackPages===scorer.plan.length)&&
       !probeTotals.errors&&!probeTotals.skipped&&!repairRollup?.pages.unavailable&&sourceIntegrity==='verified';
-    await write({type:'complete',dataset,status:ok?'ok':'partial',recorded,expected:scorer.plan.length,totals,sourceIntegrity,...(mode?{agentMode:mode,agentTotals,probeTotals}:{}),...(repairMode?{...repairScope,repairTotals,repairRollup}:{}),externalSha256:Object.fromEntries(server.externalSha256)});
+    await write({type:'complete',dataset,status:ok?'ok':'partial',recorded,expected:scorer.plan.length,totals,sourceIntegrity,...(mode?{agentMode:mode,agentTotals,probeTotals,rulesFallbackPages}:{}),...(repairMode?{...repairScope,repairTotals,repairRollup}:{}),externalSha256:Object.fromEntries(server.externalSha256)});
     for(const [label,arm] of [['Rules only','collector'],['Rules + agent','hybrid'],['axe','baseline']]) {
       const result=totals[arm];
       if(result) onLine(`${label}: ${result.detected}/${result.expected} exact, ${result.falsePositives} unmatched`);
