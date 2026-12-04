@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "scripts": {"test":"node --test", "build":"node scripts/build.mjs", "eval":"node scripts/eval.mjs"},
+  "scripts": {"test":"node --test", "build":"node scripts/build.mjs", "eval":"node scripts/eval.mjs", "demo":"npm run build && node scripts/demo.mjs"},
   "dependencies":{"axe-core":"4.14.1","dom-accessibility-api":"0.7.1"},
   "devDependencies":{"esbuild":"0.25.12","playwright":"1.58.0"}
 }

@@ -1,7 +1,8 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>FixProof M0</title><script type="module" src="site.js"></script></head>
-<body><main><h1>FixProof</h1><p>Local accessibility collection on bundled synthetic fixtures. No model or external URLs in this milestone.</p>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>FixProof</title><script type="module" src="site.js"></script></head>
+<body><main><h1>FixProof</h1><p>Accessibility collection on bundled synthetic fixtures.</p>
+<p><strong>MOCK DEMO</strong> — simulated model; real DOM edits and rescans. Not a benchmark or live model result.</p>
 <label for="fixture-picker">Synthetic fixture</label><select id="fixture-picker"><option value="form">Contact form</option><option value="modal">Dialog flow</option><option value="controls">Interactive controls</option><option value="alerts">Announcements</option><option value="control">Clean control</option></select>
-<button id="load">Load fixture</button><button id="collect" disabled>Collect snapshot</button>
-<p id="status" role="status">Loading contact form.</p><iframe title="Synthetic accessibility fixture" src="fixtures/form.html" id="fixture" width="640" height="380"></iframe>
-<h2>Results</h2><pre id="results" aria-label="Snapshot findings"></pre></main></body></html>
+<button id="load">Load fixture</button><button id="collect" disabled>Collect snapshot</button> <button id="repair" disabled>Run mock repair</button>
+<p id="status" role="status">Loading contact form.</p><iframe title="Synthetic accessibility fixture" src="fixtures/form.html" id="fixture" width="640" height="380" style="max-width:100%"></iframe>
+<section aria-labelledby="results-heading"><h2 id="results-heading">Results</h2><pre id="results" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section></main></body></html>

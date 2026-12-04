@@ -19,4 +19,10 @@ Checks: `field-name`, `meaningless-name`, `expanded-state`, `pressed-state`, `ke
 - [Playwright](https://github.com/microsoft/playwright): Chromium interaction driver.
 - [esbuild](https://github.com/evanw/esbuild): local browser-module bundling.
 
-All application and fixture source was newly written for this project. Model classification, patching, verification, request caps and deployment are not included in M0.
+All application and fixture source was newly written for this project.
+
+## M1 mock repair
+
+Run `npm run demo` to collect and verify one supported minimal repair in Chromium. The UI starts from a fresh bundled fixture, tags the proposal **MOCK**, and validates severity 1–4 and the exact one-attribute edit against its response schema and local scope guard. `verified` means the original node is still present, computes the proposed accessible name, and passes the same scan without a new generic finding. The UI will not run an unrecognized patch, arbitrary code, or a user-supplied URL. Rejected or unavailable model responses are never marked verified. Mock results are not part of `npm run eval` and are not benchmark evidence. The demo JSONL also records a shell-only accessibility check; it is not a manual screen-reader test.
+
+The static `dist/` preview contains no secrets or network model client. Reserved names for a later, separately authorized Worker are `FIXPROOF_MODEL_API_KEY`, `FIXPROOF_MODEL_ID`, and `FIXPROOF_DAILY_CALL_LIMIT`. No live provider, daily Worker counter, or live-run replay is active in this mock preview. A mock trace must never be labeled a replay of a live result.

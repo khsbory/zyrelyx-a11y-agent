@@ -2,6 +2,7 @@ import {computeAccessibleName,computeAccessibleDescription,getRole} from './dom-
 
 const NATIVE_BUTTON = 'button,input[type="button" i],input[type="submit" i],input[type="reset" i],input[type="image" i]';
 const BUTTONS = `${NATIVE_BUTTON},[role~="button"]`;
+const LINKS = 'a[href],area[href],[role~="link"]';
 const FIELDS = 'input:not([type="hidden" i]),select,textarea,[role~="textbox"],[role~="searchbox"],[role~="combobox"],[role~="listbox"],[role~="checkbox"],[role~="radio"],[role~="switch"],[role~="slider"],[role~="spinbutton"]';
 const DIALOGS = 'dialog,[role~="dialog"],[role~="alertdialog"]';
 const normalize = text => text?.replace(/\s+/g, ' ').trim() ?? '';
@@ -48,14 +49,15 @@ export async function snapshotFixture(doc) {
   const axe=violations.map(v=>({id:v.id,impact:v.impact,nodes:v.nodes.map(n=>({target:n.target,summary:n.failureSummary}))}));
   const elements = Object.create(null);
   const findings = [];
-  for (const element of doc.querySelectorAll(`[id],${FIELDS},${BUTTONS},${DIALOGS}`)) {
+  for (const element of doc.querySelectorAll(`[id],${FIELDS},${BUTTONS},${LINKS},${DIALOGS}`)) {
     const target = selectorFor(element);
     const state = elements[target] = semantic(element);
     if (!state.visible || masked(element)) continue;
     if (isField(element) && !normalize(state.name)) {
       findings.push(finding('field-name',target,state));
     }
-    if (element.matches(BUTTONS) && /^(?:button|menu|click here)?$/i.test(normalize(state.name))) {
+    const name=normalize(state.name);
+    if (element.matches(`${BUTTONS},${LINKS}`) && (!/[\p{L}\p{N}]/u.test(name) || /^(?:button|link|menu|click here|more)$/i.test(name))) {
       findings.push(finding('meaningless-name',target,state));
     }
     if (visibleDialog(element) && !normalize(state.name)) findings.push(finding('dialog-name',target,state));
