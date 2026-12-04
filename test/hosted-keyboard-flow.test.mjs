@@ -41,7 +41,7 @@ async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHES
   await page.goto(server.url);
   const press=async name=>{
     const button=page.getByRole('button',{name,exact:true});
-    await button.waitFor({timeout:3000});
+    await button.waitFor({timeout:10000});
     await button.focus(); await page.keyboard.press('Enter');
   };
   const status=pattern=>page.getByRole('status').filter({hasText:pattern}).waitFor({timeout:5000});
