@@ -71,11 +71,14 @@ test('external CLI scores exact targets on independent nested fixtures and never
       {check:'status-update',target:'#y'},
     ],axeMap:[{rule:'label',target:'#one',check:'field-name'},{rule:'aria-dialog-name',target:'#panel',check:'dialog-name'}]};
     await writeFile(manifest,JSON.stringify({version:2,pages:{independent:novel,another:{fixture:'nested/other.html',defects:[]}}}));
-    const flags=['--fixtures',fixtures,'--manifest',manifest];
+    await assert.rejects(exec(process.execPath,[cli,'--fixtures',fixtures,'--manifest',manifest],{cwd:scratch}),/EXTERNAL_OUT_REQUIRED/);
+    await assert.rejects(exec(process.execPath,[cli,'--fixtures',fixtures,'--manifest',manifest,'--out',fileURLToPath(new URL('../blocked.jsonl',import.meta.url))],{cwd:scratch}),/EXTERNAL_OUTSIDE_WORKTREE_REQUIRED/);
+    const out=join(scratch,'result.jsonl');
+    const flags=['--fixtures',fixtures,'--manifest',manifest,'--out',out];
     const result=await exec(process.execPath,[cli,...flags],{cwd:scratch,timeout:105000});
-    assert.match(result.stdout,/JSONL evidence\/eval-external-/);
-    const evidence=join(scratch,'evidence');
-    const files=await readdir(evidence);
+    assert.ok(result.stdout.includes('result.jsonl'));
+    const evidence=scratch;
+    const files=(await readdir(evidence)).filter(name=>name==='result.jsonl');
     assert.equal(files.length,1);
     const [run,page,control,complete]=(await readFile(join(evidence,files[0]),'utf8')).trim().split('\n').map(JSON.parse);
     assert.equal(run.dataset,'external');
@@ -96,7 +99,7 @@ test('external CLI scores exact targets on independent nested fixtures and never
 
     await assert.rejects(exec(process.execPath,[cli,'--manifest',manifest],{cwd:scratch}),/FIXTURES_AND_MANIFEST_REQUIRED_TOGETHER/);
     const unsafeManifest=join(scratch,'unsafe.json');
-    const unsafeFlags=['--fixtures',fixtures,'--manifest',unsafeManifest];
+    const unsafeFlags=['--fixtures',fixtures,'--manifest',unsafeManifest,'--out',join(scratch,'unsafe-result.jsonl')];
     for (const fixture of ['../outside.html','https://example.invalid/page.html','nested/%2e%2e/x.html','nested/file.html?key=1']) {
       await writeFile(unsafeManifest,JSON.stringify({version:2,pages:{unsafe:{fixture,defects:[]}}}));
       await assert.rejects(exec(process.execPath,[cli,...unsafeFlags],{cwd:scratch}),/INVALID_MANIFEST_PAGE/);
@@ -107,6 +110,6 @@ test('external CLI scores exact targets on independent nested fixtures and never
     await symlink(outside,join(fixtures,'escaped'),process.platform==='win32'?'junction':'dir');
     await writeFile(unsafeManifest,JSON.stringify({version:2,pages:{unsafe:{fixture:'escaped/leak.html',defects:[]}}}));
     await assert.rejects(exec(process.execPath,[cli,...unsafeFlags],{cwd:scratch}),/ASSET_SYMLINK_DENIED/);
-    assert.deepEqual(await readdir(evidence),files);
+    assert.deepEqual((await readdir(evidence)).filter(name=>name.endsWith('.jsonl')),files);
   } finally { await new Promise((resolve,reject)=>sentinel.close(err=>err?reject(err):resolve())); }
 });

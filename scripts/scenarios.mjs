@@ -267,12 +267,13 @@ async function dialogObservations({page,frame,call},dialog,opener,preferEscape) 
   return {findings,observations};
 }
 
-export async function runFixture(page,base,key,{fixture,prepare,external=fixture!==undefined}={}) {
+export async function runFixture(page,base,key,{fixture,prepare,requested=[],external=fixture!==undefined}={}) {
   const url=new URL(base);
   if (url.protocol!=='http:' || url.hostname!=='127.0.0.1' || !url.port || url.username || url.password || url.pathname!=='/' || url.search || url.hash) throw new Error('LOOPBACK_LEASE_REQUIRED');
   // Explicit fixture paths are relative within the external root; keys are output identifiers only.
   const file=fixture ?? `${key}.html`;
   if (!safeFixturePath(file)) throw new Error('UNSAFE_FIXTURE_PATH');
+  if (!Array.isArray(requested) || requested.length>5) throw new Error('PROBE_PLAN_LIMIT');
   const path=(external?externalPrefix:defaultPrefix)+file;
   const browser=page.context().browser();
   const withFresh=observe=>fresh(browser,url.origin,path,prepare,observe);
@@ -283,7 +284,7 @@ export async function runFixture(page,base,key,{fixture,prepare,external=fixture
   const forms=[];
   let formTargets=0;
   for (const target of targets.slice(0,probeLimit)) {
-    const probe=(activation,pointer,mode='blank')=>withFresh(async state=>{
+    const probe=(activation,pointer,mode='blank',planned=false)=>withFresh(async state=>{
       const {page,frame,call}=state;
       const node=frame.locator(target);
       const form=await bounded(frame.evaluate(prepareForm,{target,mode}));
@@ -311,7 +312,7 @@ export async function runFixture(page,base,key,{fixture,prepare,external=fixture
       findings.push(...result.findings);
       const formMode=form?.mode ?? mode;
       if (form && activation==='pointer') forms.push({target,...form,mode:formMode,submission:formSubmission});
-      observations.push({action:activation,target,evidence:result.evidence,dialog:result.dialog,dialogObservations:result.dialogObservations,
+      observations.push({action:activation,target,planned,evidence:result.evidence,dialog:result.dialog,dialogObservations:result.dialogObservations,
         ...(form ? {formMode,formInputs:form.fields,formSubmission} : {})});
       return {...result,formProbe:form};
     });
@@ -328,6 +329,13 @@ export async function runFixture(page,base,key,{fixture,prepare,external=fixture
         await probe('pointer',null,'valid');
       } else {
         for (const mode of ['invalid','valid']) forms.push({target,mode,status:'skipped',reason:pointer.formProbe.reason ?? 'form-target-limit',fields:[]});
+      }
+    }
+    for(const step of requested.filter(s=>s.target===target)) {
+      if(step.action==='submit-invalid'||step.action==='submit-valid') {
+        if(pointer.formProbe?.status==='probed') await probe('Enter',null,step.action==='submit-invalid'?'invalid':'valid',true);
+      } else if(['pointer','Enter','Space','Tab','Shift+Tab','Escape'].includes(step.action)) {
+        await probe(step.action,null,'blank',true);
       }
     }
   }

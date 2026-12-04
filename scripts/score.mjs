@@ -39,6 +39,13 @@ export async function loadScorer({cwd,manifestPath,development}) {
   return {
     preregistration,manifestSha256:digest(raw),
     plan:[...pages].map(([key,spec])=>({key,fixture:spec.fixture})),
+    agentScore(key,agent) {
+      const {expected}=pages.get(key);
+      if(agent.status!=='ok')return {status:agent.status,accurate:null,falsePositives:null,classificationMismatch:null,verified:null,taskRecovered:null};
+      const scored=match(expected,agent.confirmed);
+      const mismatch=agent.hypotheses.filter(h=>expected.some(e=>e.target===h.target)&&!expected.some(e=>pair(e)===pair(h)));
+      return {status:'ok',accurate:scored.detected,falsePositives:scored.falsePositives,classificationMismatch:mismatch.length,verified:agent.confirmed.filter(x=>x.verified).length,taskRecovered:agent.confirmed.filter(x=>x.taskRecovered).length,failures:scored.failures,unconfirmed:agent.unconfirmed.length};
+    },
     score(key,raw) {
       const {expected,maps}=pages.get(key);
       const mapped=[];
