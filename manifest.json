@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "scope": "Synthetic first-pass collection; defect IDs are scenario + check, not axe rule counts.",
+  "pages": {
+    "form": {
+      "fixture": "form.html",
+      "defects": {
+        "field-name": "Email textbox has no accessible name",
+        "error-focus": "Submit leaves focus on submit instead of the first invalid field",
+        "error-description": "Visible error is not the email's accessible description",
+        "invalid-state": "Invalid email has no exposed invalid state"
+      }
+    },
+    "modal": {
+      "fixture": "modal.html",
+      "defects": {
+        "dialog-name": "Opened dialog has no accessible name",
+        "dialog-entry": "Opening does not focus inside dialog",
+        "dialog-trap": "Tab from last dialog control escapes",
+        "dialog-return": "Close does not return focus to opener"
+      }
+    },
+    "controls": {
+      "fixture": "controls.html",
+      "defects": {
+        "meaningless-name": "Menu button name is just Menu, omitting its account purpose",
+        "expanded-state": "Menu opens but the control does not expose expanded state",
+        "keyboard-toggle": "Filter button does not activate with Enter",
+        "pressed-state": "Bold changes visually but pressed state is not exposed"
+      }
+    },
+    "alerts": {
+      "fixture": "alerts.html",
+      "defects": {
+        "status-live": "Save result has no polite live region",
+        "urgent-live": "Connection failure has no assertive live region",
+        "status-update": "Upload action does not update existing live region text",
+        "status-hidden": "Cart result is written into a hidden live region"
+      }
+    },
+    "control": {
+      "fixture": "control.html",
+      "defects": {}
+    }
+  }
+}
