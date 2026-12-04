@@ -9,12 +9,13 @@ import { runFixture } from './scenarios.mjs';
 import { localPath, serve } from './local.mjs';
 import { developmentFile, digest, git, loadScorer } from './score.mjs';
 import { mockProvider, openAIProvider, runAgent } from '../agent/core.mjs';
-import { makeRepairProvider, parseRepairRequest } from '../agent/repair-transport.mjs';
+import { makeRepairProvider } from '../agent/repair-transport.mjs';
 import { creditDevelopmentRepair, localReserve, mockDevelopmentRepairProvider, runDevelopmentRepair } from './dev-eval.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const require=createRequire(import.meta.url);
 const allowedFlags=new Set(['--fixtures','--manifest','--out','--agent','--repair']);
+const repairAssets=['dev-repair.js','generic-repair.js'];
 function parseArgs(argv) {
   const args=new Map();
   for (let i=0;i<argv.length;i+=2) {
@@ -44,17 +45,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
   const provider=mode==='mock'?mockProvider:mode==='live'?openAIProvider({env,reserve,fetcher}):null;
   const repairResponses=[];
   const liveRepairProvider=repairMode==='live'?makeRepairProvider({env,reserve,fetcher,onResponse:row=>repairResponses.push(row)}):null;
-  const repairProvider=repairMode==='mock'?mockDevelopmentRepairProvider:liveRepairProvider&& (request=>{
-    // The local driver uses nested task evidence; the API parser may expose the
-    // task as a top-level field. Normalize before reserving or dispatching.
-    try { parseRepairRequest(request); }
-    catch(error){
-      if(error.message!=='BOUNDED_REPAIR_REQUEST_REQUIRED') throw error;
-      const {kind,evidence:{task,...evidence}}=request;
-      return liveRepairProvider({kind:kind==='dialog'?'modal':kind,evidence,task});
-    }
-    return liveRepairProvider(request);
-  });
+  const repairProvider=repairMode==='mock'?mockDevelopmentRepairProvider:liveRepairProvider;
   const rubric=mode?await readFile(resolve(root,'RUBRIC.md'),'utf8'):null;
   let manifestPath,fixtures,out;
   if (development) {
@@ -77,7 +68,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
   let server,browser,page,log,path,stage,recorded=0;
   const totals={collector:{expected:0,detected:0,falsePositives:0},baseline:{expected:0,detected:0,falsePositives:0}};
   const agentTotals={pagesAvailable:0,accurate:0,falsePositives:0,classificationMismatch:0,verified:0,taskRecovered:0};
-  const repairTotals={expected:0,recorded:0,verified:0,taskRecovered:0,providerResponses:0};
+  const repairTotals={expected:0,recorded:0,verified:0,taskRecovered:0,providerResponses:0,confirmedPairs:0,pairStatuses:{},reasons:{}};
   let repairUnavailable=false;
   const write=async row=>{await log.writeFile(JSON.stringify(row)+'\n');await log.sync();};
   try {
@@ -91,14 +82,14 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
     await mkdir(resolve(stage,'dist'),{recursive:true});
     await cp(resolve(root,'site/collector.js'),resolve(stage,'dist/collector.js'));
     if (development) await cp(resolve(root,'fixtures'),resolve(stage,'dist/fixtures'),{recursive:true});
-    if(repairMode)await cp(resolve(root,'site/dev-repair.js'),resolve(stage,'dist/dev-repair.js'));
+    if(repairMode) for(const asset of repairAssets) await cp(resolve(root,'site',asset),resolve(stage,'dist',asset));
     await cp(require.resolve('axe-core/axe.min.js'),resolve(stage,'dist/axe.min.js'));
     await build({stdin:{contents:'export {computeAccessibleName,computeAccessibleDescription,getRole} from "dom-accessibility-api";',resolveDir:root},
       bundle:true,format:'esm',outfile:resolve(stage,'dist/dom-accessibility.js')});
     const files=['scripts/eval.mjs','scripts/local.mjs','scripts/scenarios.mjs','scripts/score.mjs','package-lock.json','dist/collector.js','dist/axe.min.js','dist/dom-accessibility.js'];
     files.push('scripts/dev-eval.mjs','agent/repair-transport.mjs','agent/core.mjs');
     if(mode)files.push('RUBRIC.md');
-    if(repairMode)files.push('dist/dev-repair.js');
+    if(repairMode)files.push(...repairAssets.map(asset=>`dist/${asset}`));
     if (development) files.push('dist/fixtures/fixture.js',...scorer.plan.map(({fixture})=>`dist/fixtures/${fixture}`));
     const runtimeSha256=Object.fromEntries(await Promise.all([...new Set(files)].map(async path=>[path,digest(await readFile(resolve(path.startsWith('dist/')?stage:root,path)))])));
     browser=await chromium.launch({
@@ -116,29 +107,39 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
         raw=await runFixture(page,server.url,key,{fixture,external:!development});
         score=scorer.score(key,raw);
         if(mode){
+          let recheckRaw;
           agent=await runAgent({raw,rubric,provider,reprobe:async({steps})=>{
             const fresh=await runFixture(page,server.url,key,{fixture,external:!development,requested:steps});
+            recheckRaw=fresh;
             recheck={findings:fresh.findings,requested:steps,performed:fresh.observations.filter(x=>x.planned),coverage:fresh.coverage};
             return fresh.findings;
           }});
           if(repairMode){
             const start=repairResponses.length;
             repair=await runDevelopmentRepair({browser,base:server.url,fixture,external:!development,
-              raw:{findings:[...raw.findings,...(recheck?.findings??[])]},agent,provider:async request=>{
+              raw,recheck:recheckRaw,agent,provider:async request=>{
+              const receiptStart=repairResponses.length;
               const output=await repairProvider(request);
-              if(repairMode==='live' && repairResponses.length!==start+1)throw new Error('MODEL_RESPONSE_UNACCOUNTED');
+              if(repairMode==='live' && repairResponses.length!==receiptStart+1)throw new Error('MODEL_RESPONSE_UNACCOUNTED');
               return output;
             }});
             repair.verifiedConfirmedPairs=creditDevelopmentRepair(agent,repair);
             repair.providerResponses=repairResponses.slice(start);
-            repairTotals.expected+=Number(repair.eligible===true);
-            repairTotals.recorded+=Number(repair.eligible===true&&repair.stage!=='baseline');
-            repairTotals.verified+=Number(repair.verified);
-            repairTotals.taskRecovered+=Number(repair.taskRecovered);
+            const eligible=repair.attempts.filter(attempt=>attempt.eligible);
+            repairTotals.expected+=eligible.length;
+            repairTotals.recorded+=eligible.filter(attempt=>attempt.stage!=='baseline').length;
+            repairTotals.verified+=repair.verifiedConfirmedPairs.length;
+            repairTotals.taskRecovered+=repair.recoveredTaskCount;
+            repairTotals.confirmedPairs+=repair.pairStatuses.length;
+            for(const {status,reason} of repair.pairStatuses){
+              repairTotals.pairStatuses[status]=(repairTotals.pairStatuses[status]??0)+1;
+              repairTotals.reasons[reason]=(repairTotals.reasons[reason]??0)+1;
+            }
             repairTotals.providerResponses+=repair.providerResponses.length;
             repairUnavailable||=repair.status==='unavailable';
           }
           agentMetrics=scorer.agentScore(key,agent);
+          if(repair&&agentMetrics.status==='ok') agentMetrics.taskRecovered=repair.recoveredTaskCount;
           if(agentMetrics.status==='ok'){
             agentTotals.pagesAvailable++;
             for(const metric of ['accurate','falsePositives','classificationMismatch','verified','taskRecovered'])agentTotals[metric]+=agentMetrics[metric];
@@ -152,7 +153,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
       await write({type:'page',key,fixture,...score,raw,...(mode?{agent,agentMetrics,recheck}: {}),...(repairMode?{repair}: {})});
       for (const [arm,values] of Object.entries(totals)) for (const metric of Object.keys(values)) values[metric]+=score[arm][metric];
       recorded++;
-      onLine(`${key} collector=${score.collector.detected}/${score.collector.expected} axe=${score.baseline.detected}/${score.baseline.expected}${mode?` agent-${mode}=${agentMetrics.accurate??'unavailable'} fp=${agentMetrics.falsePositives??'unavailable'} verified=${agentMetrics.verified??'unavailable'} taskRecovered=${agentMetrics.taskRecovered??'unavailable'} denied=${agent.rejectedSteps} errors=${agent.errors.join(',')||'-'}${mode==='mock'?' (smoke only)':''}`:''}${repair?` repair-${repairMode}=${repair.status}${repair.error?` (${repair.error})`:''}`:''}`);
+      onLine(`${key} collector=${score.collector.detected}/${score.collector.expected} axe=${score.baseline.detected}/${score.baseline.expected}${mode?` agent-${mode}=${agentMetrics.accurate??'unavailable'} fp=${agentMetrics.falsePositives??'unavailable'} verified=${agentMetrics.verified??'unavailable'} taskRecovered=${agentMetrics.taskRecovered??'unavailable'} denied=${agent.rejectedSteps} errors=${agent.errors.join(',')||'-'}${mode==='mock'?' (smoke only)':''}`:''}${repair?` repair-${repairMode}=${repair.status} (${repair.reason})`:''}`);
     }
     let sourceIntegrity='verified';
     try {

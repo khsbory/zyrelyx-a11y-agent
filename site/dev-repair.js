@@ -25,6 +25,9 @@ const textField = node => matches(node,'textarea,input:not([type]),input:is([typ
 const tabbable = 'a[href],button,input,textarea,select,summary,[tabindex],[contenteditable="true"]';
 
 const dialogKind = kind => kind==='modal' || kind==='dialog';
+const formChecks=new Set(['field-name','invalid-state','error-description','error-focus']);
+const dialogChecks=new Set(['dialog-name','dialog-entry','dialog-trap','dialog-return']);
+const miss=reason=>({reason});
 
 function unique(doc,selector) {
   try { const rows=doc.querySelectorAll(selector); return rows.length===1 ? rows[0] : null; }
@@ -47,6 +50,41 @@ function selectorFor(doc,node) {
   }
   const selector=path.join(' > ');
   return selector.length<=MAX_VALUE && unique(doc,selector)===node ? selector : null;
+}
+
+function groundedNode(doc,selector) {
+  if (typeof selector!=='string' || !selector.length || selector.length>MAX_VALUE) return null;
+  const node=unique(doc,selector);
+  // An approved repair can add an ID and thus change its canonical selector.
+  return node && (selectorFor(doc,node)===selector || sessions.get(doc)?.plan.bound.get(selector)===node) ? node : null;
+}
+
+function targets(hints,checks) {
+  return [...new Set((Array.isArray(hints?.findings) ? hints.findings : [])
+    .filter(row=>checks.has(row?.check)).map(row=>row.target))];
+}
+
+const cssOf=node=>node.ownerDocument.defaultView.getComputedStyle(node);
+function locallyRevealable(node) {
+  if (!node || unavailable(node)) return false;
+  if (shown(node)) return true;
+  const css=cssOf(node);
+  if (!node.hidden && css.display!=='none' && !['hidden','collapse'].includes(css.visibility)) return false;
+  for (let p=node.parentElement; p; p=p.parentElement) {
+    const style=cssOf(p);
+    if (p.hidden || style.display==='none' || ['hidden','collapse'].includes(style.visibility) || style.opacity==='0' || style.contentVisibility==='hidden') return false;
+  }
+  return true;
+}
+
+function reveal(node) {
+  node.hidden=false;
+  // Prefer the author's display after removing an inline hiding declaration.
+  // If a stylesheet still hides the node, fall back to the element's default.
+  if (node.style.display==='none') node.style.removeProperty('display');
+  if (cssOf(node).display==='none') node.style.setProperty('display','revert','important');
+  if (['hidden','collapse'].includes(node.style.visibility)) node.style.removeProperty('visibility');
+  if (['hidden','collapse'].includes(cssOf(node).visibility)) node.style.setProperty('visibility','visible','important');
 }
 
 function validSamples(doc,field) {
@@ -85,63 +123,134 @@ function errorSource(doc,field,form) {
   if (linked.length===1) return linked[0];
   const adjacent=field.nextElementSibling ?? field.parentElement?.nextElementSibling;
   const hint=node=>matches(node,'[role="alert"], [aria-live], [data-error]') || /(?:^|[-_])(?:error|invalid)(?:$|[-_])/i.test(node.id);
-  const described=lookup('aria-describedby').filter(node=>hint(node) || node.hidden || node===adjacent);
+  const described=lookup('aria-describedby').filter(node=>hint(node) || !shown(node) || node===adjacent);
   if (described.length===1) return described[0];
   if (adjacent && form.contains(adjacent) && matches(adjacent,'p,span,div,small,output') && text(adjacent) &&
-      !adjacent.querySelector(tabbable) && (adjacent.hidden || hint(adjacent) || (form.noValidate && !field.validity.valid))) return adjacent;
+      !adjacent.querySelector(tabbable) && (!shown(adjacent) || hint(adjacent) || (form.noValidate && !field.validity.valid))) return adjacent;
   return null;
 }
 
-function formRoute(doc) {
+function formRoute(doc,hints) {
+  const confirmed=targets(hints,formChecks);
+  if (confirmed.length>1) return miss('form-finding-target-ambiguous');
+  const selected=confirmed.length ? groundedNode(doc,confirmed[0]) : null;
+  if (confirmed.length && (!selected || !textField(selected) || !selected.form)) return miss('form-finding-target-invalid');
   const routes=[];
-  for (const form of doc.forms) {
+  let reason='form-no-eligible-field';
+  for (const form of selected ? [selected.form] : doc.forms) {
     if (!shown(form) || unavailable(form)) continue;
     const controls=[...form.elements];
     const submits=controls.filter(n=>matches(n,'button,input[type="submit" i]') && n.type==='submit' && focusable(n) && shown(n));
-    const fields=controls.filter(n=>textField(n) && n.willValidate && focusable(n) && shown(n)).map(field=>({field,error:errorSource(doc,field,form),...validSamples(doc,field)}));
-    const candidates=fields.filter(f=>f.invalid!==null || f.error);
-    if (submits.length!==1 || candidates.length!==1) continue;
+    const fields=controls.filter(n=>(!selected || n===selected) && textField(n) && n.willValidate && focusable(n) && shown(n));
+    const candidates=fields.map(field=>{
+      const source=errorSource(doc,field,form);
+      const error=html(source) && !source.contains(field) && !source.matches(tabbable) && !source.querySelector(tabbable) &&
+        text(source).length<=MAX_VALUE && locallyRevealable(source) ? source : null;
+      return {field,error,...validSamples(doc,field)};
+    }).filter(f=>f.invalid!==null || f.error);
+    if (candidates.length>1) return miss('form-field-ambiguous');
+    if (!candidates.length) continue;
+    if (submits.length!==1) {reason=submits.length ? 'form-submit-ambiguous' : 'form-submit-missing'; continue;}
     const {field,error,valid,invalid}=candidates[0];
+    if (!form.contains(field) || !form.contains(submits[0])) {reason='form-control-outside-form';continue;}
     routes.push({form,field,submit:submits[0],error,label:labelingSource(doc,field),valid,invalid});
   }
-  return routes.length===1 ? routes[0] : null;
+  return routes.length===1 ? {route:routes[0]} : miss(routes.length ? 'form-field-ambiguous' : reason);
 }
 
-function modalStops(container,open=shown(container)) {
+const dialogSelector='dialog,[role="dialog" i],[role="alertdialog" i]';
+const activationActions=new Set(['pointer','Enter','Space']);
+
+function modalStops(container,open=shown(container),observedStops=null) {
   return [...container.querySelectorAll(tabbable)].filter(node=>{
-    if (!focusable(node,container) || node.type==='hidden' || node.closest('dialog,[role="dialog" i],[role="alertdialog" i]')!==container) return false;
+    const nested=node.closest(dialogSelector);
+    if (!focusable(node,container) || node.type==='hidden' || nested && nested!==container && container.contains(nested)) return false;
     if (open) return shown(node);
+    if (observedStops?.size && !observedStops.has(node)) return false;
+    const inheritedHidden=['hidden','collapse'].includes(cssOf(container).visibility);
     for(let p=node; p!==container; p=p.parentElement) {
-      const css=p.ownerDocument.defaultView.getComputedStyle(p);
-      if (p.hidden || css.display==='none' || css.visibility==='hidden') return false;
+      const css=cssOf(p);
+      if (p.hidden || css.display==='none' || css.opacity==='0' || css.contentVisibility==='hidden' ||
+          ['hidden','collapse'].includes(inheritedHidden ? p.style.visibility : css.visibility)) return false;
     }
     return true;
   }).sort((a,b)=>(a.tabIndex||Infinity)-(b.tabIndex||Infinity));
 }
 
-function modalRoute(doc) {
-  const containers=[...doc.querySelectorAll('dialog,[role="dialog" i],[role="alertdialog" i]')].filter(html);
+function observedOpeners(doc,hints,target,explicit) {
+  const openers=new Map();
+  if (!target) return openers;
+  const opens=changes=>Array.isArray(changes) && changes.some(change=>change?.target===target &&
+    change.property==='visible' && change.before===false && change.after===true);
+  for (const row of Array.isArray(hints?.observations) ? hints.observations : []) {
+    const {evidence,dialog}=row ?? {};
+    // Raw stateChanges also include hover/focus deltas. Require independently
+    // witnessed activation changes, not a transition filtered out by the probe.
+    if (!activationActions.has(row?.action) || row.target!==evidence?.target ||
+        (dialog?.target ? dialog.target!==target : !explicit) || !opens(evidence.stateChanges) ||
+        (Array.isArray(evidence.changes) ? !opens(evidence.changes) : !evidence.mutations?.length)) continue;
+    if (typeof row.target!=='string' || !row.target.length || row.target.length>MAX_VALUE) continue;
+    const stops=openers.get(row.target) ?? new Set();
+    for (const selector of Array.isArray(dialog?.tabStops) ? dialog.tabStops.slice(0,MAX_NODES) : []) {
+      const stop=groundedNode(doc,selector);
+      if (stop) stops.add(stop);
+    }
+    openers.set(row.target,stops);
+  }
+  return openers;
+}
+
+function modalRoute(doc,hints) {
+  const confirmed=targets(hints,dialogChecks);
+  if (confirmed.length>1) return miss('dialog-finding-target-ambiguous');
+  const selected=confirmed.length ? groundedNode(doc,confirmed[0]) : null;
+  if (confirmed.length && !selected) return miss('dialog-finding-target-invalid');
+  const observed=Array.isArray(hints?.observations) ? hints.observations : [];
+  const containers=selected ? [selected] : [...new Set([...doc.querySelectorAll(dialogSelector),
+    ...observed.map(row=>groundedNode(doc,row?.dialog?.target))])].filter(html);
+  if (!containers.length) return miss('dialog-container-missing');
   const buttons=[...doc.querySelectorAll('button,[role="button" i],input[type="button" i],a[href]')];
   const routes=[];
+  let reason='dialog-container-ineligible';
   for (const container of containers) {
+    const explicit=matches(container,dialogSelector);
+    const generic=!explicit && matches(container,'div:not([role],[popover]),section:not([role],[popover])') &&
+      cssOf(container).position==='fixed' && !container.parentElement?.closest(dialogSelector) && !container.querySelector(dialogSelector);
+    if (!explicit && !generic) continue;
+    if (unavailable(container) || container.localName!=='dialog' && !locallyRevealable(container)) {reason='dialog-visibility-unsupported';continue;}
     const title=[...tokens(container.getAttribute('aria-labelledby')).map(id=>doc.getElementById(id)),...container.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading" i]')]
-      .find(n=>n && container.contains(n) && !n.hidden && text(n));
-    const available=n=>html(n) && !container.contains(n) && (button(n) || n.localName==='a') && shown(n) && n.tabIndex>=0 && !n.matches(':disabled');
-    const openers=buttons.filter(n=>available(n) && (references(n,'aria-controls',container) || references(n,'commandfor',container) || (container.id && n.getAttribute('href')===`#${container.id}`)));
-    const previous=container.previousElementSibling;
-    const opener=openers.length===1 ? openers[0] : openers.length===0 && containers.length===1 && previous && available(previous) && button(previous) ? previous : null;
-    const stops=modalStops(container);
+      .find(n=>n && n!==container && container.contains(n) && !unavailable(n,container) && !n.hidden && cssOf(n).display!=='none' &&
+        (!shown(container) || shown(n)) && text(n) && text(n).length<=MAX_VALUE);
+    if (!title) {reason='dialog-title-missing';continue;}
+    const available=n=>html(n) && !container.contains(n) && !n.contains(container) && activator(n) && shown(n) && focusable(n);
+    let opener,observedStops;
+    if (generic || Array.isArray(hints?.observations)) {
+      const openers=observedOpeners(doc,hints,confirmed[0] ?? selectorFor(doc,container),explicit);
+      if (openers.size>1) return miss('dialog-opener-ambiguous');
+      const opening=openers.entries().next().value;
+      if (!opening) {reason='dialog-opener-unobserved';continue;}
+      opener=groundedNode(doc,opening[0]); observedStops=opening[1];
+      if (!opener) {reason='dialog-opener-ineligible';continue;}
+    } else {
+      const openers=buttons.filter(n=>available(n) && (references(n,'aria-controls',container) || references(n,'commandfor',container) || (container.id && n.getAttribute('href')===`#${container.id}`)));
+      if (openers.length>1) return miss('dialog-opener-ambiguous');
+      const previous=container.previousElementSibling;
+      opener=openers[0] ?? (containers.length===1 && previous && button(previous) ? previous : null);
+    }
+    if (!opener || !available(opener)) {reason=opener?'dialog-opener-ineligible':'dialog-opener-missing';continue;}
+    const stops=modalStops(container,shown(container),observedStops);
+    if (!stops.length) {reason='dialog-focus-stops-missing';continue;}
     const closes=stops.filter(n=>button(n) && (n.form?.method==='dialog' && n.type==='submit' || ['close','request-close'].includes(n.getAttribute('command')) && references(n,'commandfor',container)));
-    if (title && opener && stops.length) routes.push({container,opener,title,first:stops[0],last:stops.at(-1),close:closes.length===1 ? closes[0] : null});
+    routes.push({container,opener,title,first:stops[0],last:stops.at(-1),close:closes.length===1 ? closes[0] : null,needsRole:generic});
   }
-  return routes.length===1 ? routes[0] : null;
+  return routes.length===1 ? {route:routes[0]} : miss(routes.length ? 'dialog-container-ambiguous' : reason);
 }
 
 function errorLinked(field,error) {
   return !!error && shown(error) && references(field,'aria-describedby',error) && !!text(error) && description(field).includes(text(error));
 }
 
-function discover(doc,kind) {
+function discover(doc,kind,hints) {
   const findings=[], nodes=[], map=new Map(), nodeRows=new Map();
   function add(node,purpose) {
     if (!node || map.size>=MAX_NODES && !nodeRows.has(node)) return null;
@@ -158,7 +267,8 @@ function discover(doc,kind) {
     if (!row.purposes.includes(purpose)) row.purposes.push(purpose);
     return row.selector;
   }
-  const route=kind==='form' ? formRoute(doc) : dialogKind(kind) ? modalRoute(doc) : null;
+  const result=kind==='form' ? formRoute(doc,hints) : dialogKind(kind) ? modalRoute(doc,hints) : miss('no-task-for-kind');
+  const {route}=result;
   let task=null;
   if (route) {
     const keys=kind==='form' ? ['form','field','submit','error'] : ['container','opener','title','first','last','close'];
@@ -187,10 +297,12 @@ function discover(doc,kind) {
     add(node,'control');
     for (const id of [...tokens(node.getAttribute('aria-controls')), ...tokens(node.getAttribute('popovertarget'))]) add(doc.getElementById(id),'controlled');
   }
-  return {public:{kind,findings,nodes,task},map,route:task ? route : null,nodeRows};
+  return {public:{kind,findings,nodes,task,...(!task && {reason:route ? 'task-selector-unavailable' : result.reason})},map,route:task ? route : null,nodeRows};
 }
 
-export function collectRepair(doc,kind) { return discover(doc,kind).public; }
+// Hints are local evidence, not provider output: confirmed check/target pairs
+// and the raw scenario observation rows with their original probe evidence.
+export function collectRepair(doc,kind,hints) { return discover(doc,kind,hints).public; }
 
 function deny() { throw new Error('REPAIR_PROPOSAL_DENIED'); }
 function record(obj,keys) {
@@ -226,12 +338,12 @@ function backgroundNodes(container,doc) {
   return nodes;
 }
 
-function compile(doc,kind,operations,allowed) {
-  const scan=discover(doc,kind), route=scan.route;
+function compile(doc,kind,operations,allowed,hints) {
+  const scan=discover(doc,kind,hints), route=scan.route;
   const bound=new Map(), attrs=new Map(), calls=[], effects=[], expectations=[];
   const ids=new Set(), conflicts=new Set();
   const selectors=Object.fromEntries([...scan.map].map(([key,node])=>[key,node]));
-  let mark=false, focus=false, dialog=false, statusParent=null;
+  let mark=false, focus=false, dialog=false, statusParent=null, authorErrorStyle=null;
   function bind(selector) {
     if (selector===null) return null;
     const node=Object.hasOwn(selectors,selector) ? selectors[selector] : null;
@@ -314,9 +426,10 @@ function compile(doc,kind,operations,allowed) {
         break;
       case 'dialogize': {
         const title=bind(value);
-        if (!dialogKind(kind) || node!==route?.container || !source || source!==route.opener || !activator(source) || !title || title!==route.title || unavailable(node) || node.localName!=='dialog' && !shown(node) && !node.hidden) deny();
+        if (!dialogKind(kind) || node!==route?.container || !source || source!==route.opener || !activator(source) || !title || title!==route.title || unavailable(node) || node.localName!=='dialog' && !locallyRevealable(node)) deny();
         if (route.close && !plainControl(route.close) && route.close.form?.method!=='dialog') deny();
         claim(target,'name');
+        if (route.needsRole) attr(node,'role','dialog');
         attr(node,'aria-labelledby',id(title));
         if (shown(node)) {
           attr(node,'aria-modal','true');
@@ -324,7 +437,7 @@ function compile(doc,kind,operations,allowed) {
         }
         dialog=true;
         call(operation,'On activation, expose modal semantics, contain Tab and restore opener focus on dismissal');
-        expectations.push(()=>name(node)===text(title) && !!text(title));
+        expectations.push(()=>['dialog','alertdialog'].includes(getRole(node)) && name(node)===text(title) && !!text(title));
         break;
       }
       case 'setExpanded': {
@@ -365,8 +478,15 @@ function compile(doc,kind,operations,allowed) {
     // The local path cannot safely guess how to repair other validating fields.
     if ([...form.elements].some(n=>n!==field && n.willValidate && !n.validity.valid)) deny();
     if (mark) {
-      if (!shown(error) && !error.hidden) deny();
+      if (!locallyRevealable(error)) deny();
+      authorErrorStyle=error.getAttribute('style');
       attr(error,'hidden','');
+      if (shown(error)) {
+        const style=doc.createElement('div');
+        style.setAttribute('style',error.getAttribute('style') ?? '');
+        style.style.setProperty('display','none','important');
+        attr(error,'style',style.getAttribute('style'));
+      }
       attr(field,'aria-invalid',null);
       const rest=tokens(field.getAttribute('aria-describedby')).filter(token=>token!==(attrs.get(error)?.get('id') ?? error.id));
       attr(field,'aria-describedby',rest.join(' ') || null);
@@ -376,7 +496,7 @@ function compile(doc,kind,operations,allowed) {
     statusParent=form;
   }
   if (dialog) for (const key of ['container','opener','title','first','last','close']) bind(scan.public.task[key]);
-  return {scan,bound,attrs,calls,effects,expectations,mark,focus,dialog,statusParent};
+  return {scan,bound,attrs,calls,effects,expectations,mark,focus,dialog,statusParent,authorErrorStyle};
 }
 
 function setAttr(node,key,value) {
@@ -428,7 +548,7 @@ function snapshot(node,keys) {
   return ()=>{for (const [key,value] of saved) setAttr(node,key,value);};
 }
 
-function installForm(doc,{scan,mark,focus},session) {
+function installForm(doc,{scan,mark,focus,authorErrorStyle},session) {
   const {form,field,error}=scan.route;
   const {signal}=session.mutations;
   const status=createStatus(doc);
@@ -436,7 +556,7 @@ function installForm(doc,{scan,mark,focus},session) {
   session.status=status;
   session.undo.push(()=>status.remove());
   const restoreField=snapshot(field,['aria-invalid','aria-describedby']);
-  const restoreError=mark ? snapshot(error,['hidden']) : null;
+  const restoreError=mark ? snapshot(error,['hidden','style']) : null;
   session.undo.push(restoreField);
   if (restoreError) session.undo.push(restoreError);
   const clear=()=>{if (mark) {restoreField(); restoreError();}};
@@ -445,7 +565,8 @@ function installForm(doc,{scan,mark,focus},session) {
     const invalid=[...form.elements].filter(node=>node.willValidate && !node.validity.valid);
     if (invalid.length) {
       if (mark && invalid.includes(field)) {
-        error.hidden=false;
+        setAttr(error,'style',authorErrorStyle);
+        reveal(error);
         field.setAttribute('aria-invalid','true');
         field.setAttribute('aria-describedby',[...new Set([...tokens(field.getAttribute('aria-describedby')),error.id])].join(' '));
       }
@@ -459,7 +580,9 @@ function installForm(doc,{scan,mark,focus},session) {
   // Native defaults and author submit handlers are bypassed for this local-only
   // task, including inside a sandbox in which native submission cannot fire.
   doc.addEventListener('keydown',event=>{
-    if (!keyboard(event) || !event.cancelable || !formActivation(event,scan.route) || !focused(doc,event.target)) return;
+    if (!keyboard(event) || !event.cancelable || !focused(doc,event.target)) return;
+    const implicit=event.key==='Enter' && !event.shiftKey && event.target.form===form && event.target.localName==='input' && textField(event.target);
+    if (!implicit && !formActivation(event,scan.route)) return;
     intercept(event); run();
   },{capture:true,signal});
   doc.addEventListener('click',event=>{
@@ -481,29 +604,43 @@ function installModal(doc,{scan},session) {
   const {signal}=session.mutations;
   const native=container.localName==='dialog';
   const initialFocus=doc.activeElement;
-  const restore=snapshot(container,['hidden','aria-modal']);
+  const restore=snapshot(container,['hidden','aria-modal','style']);
   const wasShown=shown(container), wasOpen=native && container.open, wasModal=native && container.matches(':modal');
   const background=backgroundNodes(container,doc);
   const restoreBackground=background.map(n=>snapshot(n,['inert']));
-  let managing=false;
+  let managing=false, restoreDisplay=null;
   const restoreInert=()=>restoreBackground.forEach(fn=>fn());
   const enter=()=>{
     if (managing) return;
-    container.hidden=false;
-    if (native && !container.matches(':modal')) {
-      if (container.open) container.close();
-      container.showModal();
+    restoreDisplay?.();
+    if (native) {
+      container.hidden=false;
+      if (!container.matches(':modal')) {
+        if (container.open) container.close();
+        container.showModal();
+      }
     }
-    if (!shown(container)) return;
+    reveal(container);
+    const first=modalStops(container)[0];
+    if (!shown(container) || !first || !shown(route.title)) {
+      if (native && container.open) container.close();
+      restore();
+      return;
+    }
     managing=true;
     for (const n of background) n.inert=true;
     container.setAttribute('aria-modal','true');
-    modalStops(container)[0]?.focus();
+    first.focus();
   };
   const dismiss=()=>{
     if (!managing) return;
     managing=false;
-    if (native) container.close(); else container.hidden=true;
+    restoreDisplay=snapshot(container,['style']);
+    if (native) container.close();
+    if (!native || shown(container)) {
+      container.hidden=true;
+      if (shown(container)) container.style.setProperty('display','none','important');
+    }
     container.removeAttribute('aria-modal');
     restoreInert();
     opener.focus();
@@ -654,6 +791,9 @@ function protectedControls(doc,route) {
 }
 
 function sameMap(a,b) {return a.size===b.size && [...a].every(([key,node])=>b.get(key)===node);}
+function sameTask(a,b) {
+  return a===b || !!a && !!b && Object.keys(b).every(key=>key==='valid' || key==='invalid' || a[key]===b[key]);
+}
 function allowedSelectors(grounds) {
   if (grounds===undefined) return null;
   if (!Array.isArray(grounds?.nodes) || grounds.nodes.length>MAX_NODES) deny();
@@ -662,13 +802,16 @@ function allowedSelectors(grounds) {
 
 export function prepareRepair(doc,kind,proposal,grounds) {
   const operations=normalize(proposal), allowed=allowedSelectors(grounds);
+  const hints=grounds?.hints===undefined ? undefined : doc.defaultView.structuredClone(grounds.hints);
   // A grounded task permits edits to its evidenced controls, not every node
   // included as model context. The compile step separately checks each relation.
-  const task=grounds?.task??collectRepair(doc,kind).task;
+  const plan=compile(doc,kind,operations,allowed,hints);
+  const discovered=plan.scan.public.task;
+  const task=grounds?.task??discovered;
+  if (!sameTask(task,discovered)) deny();
   if(task && operations.some(({op,target})=>kind==='form'
     ? (op==='focusFirstInvalidOnSubmit'?target!==task.form:target!==task.field)
     : dialogKind(kind) && target!==task.container)) deny();
-  const plan=compile(doc,kind,operations,allowed);
   const diff=markupDiff(doc,plan);
   let active=null;
   function rollback() {
@@ -681,9 +824,9 @@ export function prepareRepair(doc,kind,proposal,grounds) {
   }
   return {diff,apply() {
     if (sessions.has(doc)) throw new Error('REPAIR_ALREADY_APPLIED');
-    const current=compile(doc,kind,operations,allowed);
-    if (!sameMap(plan.bound,current.bound) || markupDiff(doc,current)!==diff) throw new Error('REPAIR_GROUNDS_CHANGED');
-    const session={kind,before:current.scan.public,plan:current,proof:{},undo:[],controls:protectedControls(doc,current.scan.route),
+    const current=compile(doc,kind,operations,allowed,hints);
+    if (!sameTask(discovered,current.scan.public.task) || !sameMap(plan.bound,current.bound) || markupDiff(doc,current)!==diff) throw new Error('REPAIR_GROUNDS_CHANGED');
+    const session={kind,hints,before:current.scan.public,plan:current,proof:{},undo:[],controls:protectedControls(doc,current.scan.route),
       mutations:new doc.defaultView.AbortController(),witness:new doc.defaultView.AbortController()};
     active=session; sessions.set(doc,session);
     try {
@@ -703,7 +846,7 @@ export function prepareRepair(doc,kind,proposal,grounds) {
 }
 
 export function checkRepair(doc,kind) {
-  const session=sessions.get(doc), after=collectRepair(doc,kind);
+  const session=sessions.get(doc), after=collectRepair(doc,kind,session?.hints);
   const result={verified:false,taskRecovered:false,verifiedPairs:[],checkpoints:{},before:null,after,newIssues:[],task:null};
   if (!session || session.kind!==kind) return result;
   const {before,proof,plan,controls,status}=session;

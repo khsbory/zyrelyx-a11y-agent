@@ -3,6 +3,41 @@ import test from 'node:test';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { creditDevelopmentRepair, runDevelopmentRepair } from '../scripts/dev-eval.mjs';
+
+test('generic verification credits only the independently grounded pair, not a task',()=>{
+  const finding={check:'expanded-state',target:'#toggle'};
+  const other={check:'control-activation',target:'#toggle'};
+  const agent={confirmed:[{...finding},{...other}]};
+  assert.deepEqual(creditDevelopmentRepair(agent,{verified:true,taskRecovered:'n/a',
+    grounded:[finding],verifiedPairs:[finding,other]}),[finding]);
+  assert.equal(agent.confirmed[0].verified,true);
+  assert.equal(agent.confirmed[0].taskRecovered,false);
+  assert.equal(agent.confirmed[1].verified,undefined);
+});
+
+test('a control with no confirmed findings does not open a repair context',async()=>{
+  const repair=await runDevelopmentRepair({raw:{findings:[]},agent:{status:'ok',confirmed:[]}});
+  assert.equal(repair.status,'not-applicable');
+  assert.equal(repair.reason,'NO_CONFIRMED_FINDINGS');
+  assert.deepEqual(repair.pairStatuses,[]);
+});
+
+test('an uncorroborated confirmation has a pair reason and does not call a provider',async()=>{
+  const finding={check:'control-name',target:'#button'};
+  const repair=await runDevelopmentRepair({raw:{findings:[]},agent:{status:'ok',confirmed:[finding]}});
+  assert.equal(repair.verified,false);
+  assert.deepEqual(repair.pairStatuses.map(({check,target,status,reason})=>({check,target,status,reason})),
+    [{...finding,status:'unsupported',reason:'NO_INDEPENDENT_FINDING'}]);
+});
+
+test('a confirmed control activation without an eligible mapping does not earn credit',async()=>{
+  const finding={check:'control-activation',target:'#button'};
+  const repair=await runDevelopmentRepair({raw:{findings:[finding]},agent:{status:'ok',confirmed:[finding]}});
+  assert.equal(repair.verified,false);
+  assert.deepEqual(repair.attempts,[]);
+  assert.equal(repair.pairStatuses[0].reason,'NO_ELIGIBLE_REPAIR_MAPPING');
+});
 
 async function workspace(t){
   const parent=process.env.LOCALAPPDATA ? resolve(process.env.LOCALAPPDATA,'hermes','cache','scratch') : process.env.TMPDIR||tmpdir();
@@ -11,6 +46,90 @@ async function workspace(t){
   t.after(()=>rm(scratch,{recursive:true,force:true,maxRetries:3}));
   return scratch;
 }
+
+test('multiple repair groups on one page retain their own provider receipts and exact pair proof',async t=>{
+  const {runEvaluation}=await import('../scripts/eval.mjs');
+  const scratch=await workspace(t),fixtures=resolve(scratch,'fixtures');
+  await mkdir(fixtures);
+  await writeFile(resolve(fixtures,'grouped.html'),`<!doctype html><html lang="en"><title>Groups</title><main>
+    <button id="first" aria-controls="first-panel" onclick="this.nextElementSibling.hidden=false">First panel</button><p id="first-panel" hidden>First content</p>
+    <button id="second" aria-controls="second-panel" onclick="this.nextElementSibling.hidden=false">Second panel</button><p id="second-panel" hidden>Second content</p>
+    </main></html>`);
+  const defects=['#first','#second'].map(target=>({check:'expanded-state',target}));
+  const manifest=resolve(scratch,'manifest.json');
+  await writeFile(manifest,JSON.stringify({version:2,pages:{groups:{fixture:'grouped.html',defects}}}));
+  const transport=[];
+  const env={LOCALAPPDATA:scratch,FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-groups',
+    FIXPROOF_DAILY_CALL_LIMIT:'3',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
+  const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
+    '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
+    assert.equal(url,'https://provider.invalid/v1/chat/completions');
+    const {messages,response_format}=JSON.parse(options.body);
+    const {name}=response_format.json_schema, payload=JSON.parse(messages[1].content);
+    transport.push(name);
+    let answer;
+    if(name==='fixproof_repair'){
+      assert.equal(payload.kind,'generic');
+      assert.equal(payload.task,null);
+      assert.equal(payload.evidence.findings.length,1);
+      assert.deepEqual(Object.keys(payload.evidence).sort(),['findings','nodes']);
+      const [{target}]=payload.evidence.findings;
+      answer={operations:[{op:'setExpanded',target,related:`${target}-panel`,value:null}]};
+    } else {
+      assert.equal(name,'fixproof_hypotheses');
+      answer={steps:[],hypotheses:defects.map(finding=>({...finding,severity:2,
+        quote:'"expanded":null',evidenceId:payload.evidence.find(row=>row.target===finding.target&&row.vector).id}))};
+    }
+    return new Response(JSON.stringify({model:'offline-groups',choices:[{message:{content:JSON.stringify(answer)}}]}));
+  }});
+  const [run,page,complete]=(await readFile(result.path,'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(result.ok,true);
+  assert.ok(run.runtimeSha256['dist/generic-repair.js']);
+  assert.deepEqual(page.repair.pairStatuses.map(({check,target,status,taskRecovered})=>({check,target,status,taskRecovered})),
+    defects.map(finding=>({...finding,status:'verified',taskRecovered:'n/a'})),JSON.stringify(page.repair.attempts.map(({status,reason})=>({status,reason}))));
+  assert.equal(page.repair.providerResponses.length,2);
+  assert.deepEqual(transport,['fixproof_hypotheses','fixproof_repair','fixproof_repair']);
+  assert.equal(page.agentMetrics.verified,2);
+  assert.equal(page.agentMetrics.taskRecovered,0);
+  assert.equal(complete.repairTotals.verified,2);
+  assert.equal(complete.repairTotals.providerResponses,2);
+  assert.equal(complete.repairTotals.taskRecovered,0);
+});
+
+test('an incomplete form can repair a grounded name without claiming task recovery',async t=>{
+  const {runEvaluation}=await import('../scripts/eval.mjs');
+  const scratch=await workspace(t),fixtures=resolve(scratch,'fixtures');
+  await mkdir(fixtures);
+  await writeFile(resolve(fixtures,'form.html'),`<!doctype html><html lang="en"><title>Form</title><main>
+    <form><span>Reply email</span><input id="mail" type="email" required><button>Check</button></form></main></html>`);
+  const finding={check:'field-name',target:'#mail'}, manifest=resolve(scratch,'manifest.json');
+  await writeFile(manifest,JSON.stringify({version:2,pages:{form:{fixture:'form.html',defects:[finding]}}}));
+  const env={LOCALAPPDATA:scratch,FIXPROOF_MODEL_API_KEY:'not-real',FIXPROOF_MODEL_ID:'offline-form',
+    FIXPROOF_DAILY_CALL_LIMIT:'2',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
+  const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
+    '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
+    assert.equal(url,'https://provider.invalid/v1/chat/completions');
+    const {messages,response_format}=JSON.parse(options.body);
+    const payload=JSON.parse(messages[1].content);
+    let answer;
+    if(response_format.json_schema.name==='fixproof_repair'){
+      assert.equal(payload.kind,'form');
+      assert.deepEqual(payload.evidence.findings,[finding]);
+      assert.equal(payload.task.valid,null);
+      answer={operations:[{op:'linkLabel',target:'#mail',related:payload.evidence.nodes.find(row=>row.purposes.includes('label')).selector,value:null}]};
+    } else {
+      answer={steps:[],hypotheses:[{...finding,severity:2,quote:'"name":""',evidenceId:payload.evidence.find(row=>row.target==='#mail'&&row.vector).id}]};
+    }
+    return new Response(JSON.stringify({model:'offline-form',choices:[{message:{content:JSON.stringify(answer)}}]}));
+  }});
+  const [,page,complete]=(await readFile(result.path,'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(result.ok,true);
+  assert.equal(page.repair.verified,true,JSON.stringify(page.repair.pairStatuses));
+  assert.equal(page.repair.taskRecovered,false);
+  assert.equal(page.repair.recoveredTaskCount,0);
+  assert.equal(page.repair.attempts[0].gap,'FORM_ERROR_SOURCE_UNGROUNDED');
+  assert.equal(complete.repairTotals.taskRecovered,0);
+});
 
 test('development live evaluator records only confirmed repaired pairs using the shared transport',async t => {
   const {runEvaluation} = await import('../scripts/eval.mjs');
@@ -58,7 +177,7 @@ test('development live evaluator records only confirmed repaired pairs using the
   assert.equal(pages.modal.repair.error,'MODEL_SCHEMA');
   assert.equal(pages.modal.repair.verified,false);
   assert.equal(pages.modal.agentMetrics.verified,0);
-  assert.ok(['alerts','controls','control'].every(kind=>pages[kind].repair.status==='unsupported'));
+  assert.ok(['alerts','controls','control'].every(kind=>pages[kind].repair.status==='not-applicable'&&pages[kind].repair.reason==='NO_CONFIRMED_FINDINGS'));
   assert.deepEqual(requests.filter(r=>r.schema==='fixproof_repair').map(r=>r.payload.kind==='modal'?'dialog':r.payload.kind),['form','dialog']);
   const ledger = resolve(scratch,'hermes','cache','scratch','fixproof-model-budget');
   const [day] = await readdir(ledger);

@@ -130,7 +130,8 @@ test('LOCAL live-mode CLI preserves the offline transport receipts and exact cho
     assert.ok(repairs.every(row=>row.taskRecovered&&row.providerResponses.length===1&&row.providerResponses[0].model==='offline-cli-double'));
     assert.match(repairs[0].diff,/Email address/);
     assert.match(repairs[1].diff,/dialog-title/);
-    assert.deepEqual(rows.at(-1).repairTotals,{expected:2,recorded:2,verified:2,taskRecovered:2,providerResponses:2});
+    assert.deepEqual(rows.at(-1).repairTotals,{expected:2,recorded:2,verified:2,taskRecovered:2,providerResponses:2,
+      confirmedPairs:2,pairStatuses:{verified:2},reasons:{REPAIR_VERIFIED:2}});
     const budget=resolve(cache,'fixproof-model-budget');
     const [day]=await readdir(budget);
     assert.deepEqual((await readdir(resolve(budget,day))).sort(),Array.from({length:7},(_,i)=>`${i+1}.slot`));
