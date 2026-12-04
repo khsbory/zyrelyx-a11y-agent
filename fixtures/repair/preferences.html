@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Preferences practice</title>
+<main><h1>Preferences practice</h1>
+<button id="show-options" type="button">Review options</button>
+<dialog id="option-pane"><h2 id="pane-title">Reading options</h2>
+  <button id="keep-options" type="button" autofocus>Keep options</button>
+  <button id="dismiss-options" type="button">Dismiss</button>
+</dialog>
+<button id="move-on" type="button">Continue</button>
+<p id="options-receipt" role="status"></p></main>
+<script>
+  const pane = document.getElementById('option-pane');
+  document.getElementById('show-options').addEventListener('click', () => pane.showModal());
+  for (const id of ['keep-options','dismiss-options']) document.getElementById(id).addEventListener('click', () => pane.close());
+  document.getElementById('move-on').addEventListener('click', () => {
+    document.getElementById('options-receipt').textContent = 'Continued after reviewing options.';
+  });
+</script></html>

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Contact preferences practice</title>
+<main><h1>Contact preferences practice</h1>
+<form id="contact-practice" novalidate>
+  <span id="contact-prompt">Reply email</span> <input id="reply-address" type="email" required>
+  <p id="invalid-address" hidden>Enter an email address.</p>
+  <button id="save-contact" type="submit">Save contact</button>
+  <p id="contact-receipt" role="status"></p>
+</form></main>
+<script>
+  const field = document.getElementById('reply-address');
+  const error = document.getElementById('invalid-address');
+  document.getElementById('save-contact').addEventListener('click', event => {
+    event.preventDefault();
+    if (!field.validity.valid) {
+      error.hidden = false;
+      field.setAttribute('aria-invalid', 'true');
+      field.setAttribute('aria-describedby', error.id);
+      field.focus();
+      return;
+    }
+    error.hidden = true;
+    field.removeAttribute('aria-invalid');
+    field.removeAttribute('aria-describedby');
+    document.getElementById('contact-receipt').textContent = 'Contact saved in practice.';
+  });
+</script></html>

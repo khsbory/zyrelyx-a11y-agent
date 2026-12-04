@@ -1,11 +1,13 @@
-const reserved=['FIXPROOF_MODEL_API_KEY','FIXPROOF_MODEL_ID','FIXPROOF_DAILY_CALL_LIMIT'];
+const modelConfig=['FIXPROOF_MODEL_API_KEY','FIXPROOF_MODEL_ID','FIXPROOF_MODEL_BASE_URL'];
+const budgetPrefixes=['FIXPROOF_BUDGET_REDIS','UPSTASH_REDIS_REST','KV_REST_API'];
 export default function handler(req,res) {
   res.setHeader('Cache-Control','no-store');
   if(req.method!=='GET') {
     res.setHeader('Allow','GET');
     return res.status(405).json({code:'METHOD_NOT_ALLOWED'});
   }
-  // Fail closed even if a variable is mistakenly configured. Never return its value.
-  const anyConfigured=reserved.some(name=>Boolean(process.env[name]));
-  return res.status(200).json({mode:'MOCK',live:false,environment: anyConfigured?'configured_but_disabled':'unset'});
+  // Presence is not proof of a call. The live endpoint validates the real settings.
+  const modelConfigured=modelConfig.every(name=>Boolean(process.env[name]?.trim()));
+  const sharedBudgetConfigured=budgetPrefixes.some(p=>process.env[`${p}_URL`]&&process.env[`${p}_TOKEN`]);
+  return res.status(200).json({mockRepair:true,liveHypothesesConfigured:modelConfigured&&sharedBudgetConfigured,sharedBudgetConfigured,liveRepair:false});
 }

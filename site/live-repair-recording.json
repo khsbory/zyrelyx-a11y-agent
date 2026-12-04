@@ -1,0 +1,27 @@
+{
+  "source": "LOCAL_LIVE_SYNTHETIC",
+  "recordedAt": "2026-12-04T13:07:45.738Z",
+  "recordingSha256": "1cf882652d5c690faa0a74b29ba3c0b2cf26a541c4980b94e7323c2328edc72c",
+  "repairs": [
+    {
+      "fixture": "contact.html",
+      "verified": true,
+      "taskRecovered": true,
+      "diff": "--- a/contact.html.semantic-attributes.json\n+++ b/contact.html.semantic-attributes.json\n@@ -1 +1 @@\n-{\"target\":\"#reply-address\",\"attributes\":{}}\n+{\"target\":\"#reply-address\",\"attributes\":{\"aria-labelledby\":\"contact-prompt\"}}\n",
+      "providerResponse": {
+        "status": 200,
+        "model": "openai/gpt-6-luna"
+      }
+    },
+    {
+      "fixture": "preferences.html",
+      "verified": true,
+      "taskRecovered": true,
+      "diff": "--- a/preferences.html.semantic-attributes.json\n+++ b/preferences.html.semantic-attributes.json\n@@ -1 +1 @@\n-{\"target\":\"#option-pane\",\"attributes\":{}}\n+{\"target\":\"#option-pane\",\"attributes\":{\"aria-labelledby\":\"pane-title\"}}\n",
+      "providerResponse": {
+        "status": 200,
+        "model": "openai/gpt-6-luna"
+      }
+    }
+  ]
+}
