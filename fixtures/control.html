@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>FixProof control fixture</title>
+<script defer src="fixture.js"></script></head><body data-control="true">
+<main><h1>FixProof control fixture</h1><h2>Contact form</h2><form id="contact" novalidate>
+<label for="email">Email address</label><input id="email" type="email" required><p id="email-error" hidden>Enter a valid email address.</p>
+<button id="send">Send</button></form>
+<h2>Dialog flow</h2><button id="open-dialog">Open preferences</button>
+<section id="preferences" role="dialog" aria-labelledby="dialog-title" hidden><h3 id="dialog-title">Preferences</h3>
+<button id="first-dialog">Edit settings</button><button id="close-dialog">Close preferences</button></section>
+<button id="after-dialog">Continue outside dialog</button>
+<h2>Interactive controls</h2><button id="account-menu" aria-controls="account-links" aria-expanded="false">Account menu</button>
+<ul id="account-links" hidden><li><a href="#profile">Profile</a></li></ul>
+<button id="filter">Filter results</button><p id="filter-result">All items</p><button id="bold" aria-pressed="false">Bold preview</button><p id="preview">Preview text</p>
+<h2>Announcements</h2><button id="save">Save settings</button><p id="save-result" role="status"></p>
+<button id="connect">Connect</button><p id="connect-result" role="alert"></p>
+<button id="upload">Upload demo file</button><p id="upload-result" role="status">Ready</p>
+<button id="cart">Add to cart</button><p id="cart-result" role="status" ></p></main></body></html>
