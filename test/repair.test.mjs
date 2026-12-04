@@ -104,7 +104,13 @@ test('LOCAL live-mode CLI preserves the offline transport receipts and exact cho
       const kind=body.response_format.json_schema.name;
       const payload=JSON.parse(body.messages[1].content);
       let result;
-      if(kind==='fixproof_repair') result={recipe:payload.candidates[0]};
+      if(kind==='fixproof_repair') {
+        const task=payload.evidence.task ?? payload.task;
+        if(!task||!body.response_format.json_schema.schema.properties.operations||Object.hasOwn(payload,'candidates')) throw new Error('REPAIR_SCHEMA');
+        const op=(op,target,related=null,value=null)=>({op,target,related,value});
+        result={operations:task.field ? [op('linkLabel',task.field,payload.evidence.nodes.find(n=>n.purposes.includes('label')).selector),
+          op('markInvalidAndDescribe',task.field,task.error),op('focusFirstInvalidOnSubmit',task.form)] : [op('dialogize',task.container,task.opener,task.title)]};
+      }
       else if(kind==='fixproof_hypotheses') {
         const row=payload.evidence.find(x=>x.vector?.name===''&&['#email','#preferences'].includes(x.target));
         result={steps:[],hypotheses:row?[{check:row.target==='#email'?'field-name':'dialog-name',target:row.target,severity:2,evidenceId:row.id,quote:JSON.stringify({name:''}).slice(1,-1)}]:[]};
@@ -116,7 +122,7 @@ test('LOCAL live-mode CLI preserves the offline transport receipts and exact cho
     const env={...cleanEnv(),LOCALAPPDATA:stage,PLAYWRIGHT_BROWSERS_PATH:dirname(dirname(dirname(chromium.executablePath()))),
       FIXPROOF_MODEL_API_KEY:'synthetic',FIXPROOF_MODEL_ID:'synthetic',FIXPROOF_DAILY_CALL_LIMIT:'7',FIXPROOF_MODEL_BASE_URL:'https://model.invalid/v1/'};
     await assert.rejects(exec(process.execPath,['scripts/eval.mjs','--repair','live'],{timeout:10000,env:cleanEnv()}),/MODEL_KEY_REQUIRED/);
-    await assert.rejects(exec(process.execPath,['scripts/eval.mjs','--fixtures','no-such-root','--manifest','no-such-file','--out','no-such-output.jsonl','--repair','live'],{timeout:10000,env:cleanEnv()}),/REPAIR_DEVELOPMENT_ONLY/);
+    await assert.rejects(exec(process.execPath,['scripts/eval.mjs','--fixtures','no-such-root','--manifest','no-such-file','--out','no-such-output.jsonl','--repair','live'],{timeout:10000,env:cleanEnv()}),/EXTERNAL_REPAIR_REQUIRES_LIVE_DIAGNOSIS/);
     const {stdout}=await exec(process.execPath,['--import',`data:text/javascript;base64,${Buffer.from(preload).toString('base64')}`,'scripts/eval.mjs','--repair','live'],{timeout:120000,env});
     const rows=await auditRows(t,stdout);
     const repairs=rows.filter(row=>row.type==='page'&&['form','modal'].includes(row.key)).map(row=>row.repair);

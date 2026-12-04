@@ -1,6 +1,12 @@
 import { makeRepairProvider, parseRepairRequest } from '../agent/repair-transport.mjs';
 import { distributedGate, GLOBAL_LIMIT, trustedIP } from './_lib/budget.mjs';
 
+const PUBLIC_FAILURES = new Set([
+  'MODEL_KEY_REQUIRED', 'MODEL_ID_REQUIRED', 'MODEL_ENDPOINT_DENIED', 'MODEL_TRUSTED_IP_REQUIRED',
+  'MODEL_BUDGET_GATE_REQUIRED', 'MODEL_DISTRIBUTED_BUDGET_REQUIRED', 'MODEL_BUDGET_UNAVAILABLE',
+  'MODEL_BUDGET_EXHAUSTED', 'MODEL_TIMEOUT', 'MODEL_TRANSPORT', 'MODEL_RATE_LIMIT', 'MODEL_HTTP_ERROR', 'MODEL_SCHEMA',
+]);
+
 export function makeHandler({env = process.env, fetcher = globalThis.fetch, now = Date.now} = {}) {
   return async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -25,7 +31,7 @@ export function makeHandler({env = process.env, fetcher = globalThis.fetch, now 
       const provider = makeRepairProvider({env: { ...env, FIXPROOF_DAILY_CALL_LIMIT: String(GLOBAL_LIMIT) }, reserve, fetcher});
       proposal = await provider(body);
     } catch (error) {
-      const code = typeof error?.message === 'string' && /^MODEL_[A-Z_]+$/.test(error.message) ? error.message : 'MODEL_UNAVAILABLE';
+      const code = PUBLIC_FAILURES.has(error?.message) ? error.message : 'MODEL_UNAVAILABLE';
       return res.status(code === 'MODEL_BUDGET_EXHAUSTED' ? 429 : 503).json(budget.length ? { code, budget } : { code });
     }
     return res.status(200).json({ mode: 'LIVE_REPAIR_PROPOSAL', proposal, verified: false, budget });

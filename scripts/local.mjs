@@ -20,6 +20,48 @@ export function safeFixturePath(path) {
 export const externalPrefix='/__fixtures/';
 export const shellPath='/__bench__/';
 export const assetExtension=path=>types.has(extname(path)) && extname(path)!=='.html';
+const repairAssets=new Set(['/dev-repair.js','/collector.js','/dom-accessibility.js','/axe.min.js']);
+const assetKinds=new Set(['script','stylesheet','image','font']);
+export async function openRepairFixture({browser,base,fixture,external}) {
+  const url=new URL(base);
+  if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!url.port||url.href!==base||url.username||url.password||
+      url.pathname!=='/'||url.search||url.hash) throw new Error('LOOPBACK_LEASE_REQUIRED');
+  if(!safeFixturePath(fixture)) throw new Error('UNSAFE_FIXTURE_PATH');
+  const context=await browser.newContext({serviceWorkers:'block',acceptDownloads:false});
+  try {
+    context.setDefaultTimeout(3000);
+    await context.routeWebSocket('**/*',socket=>socket.close());
+    const page=await context.newPage();
+    const shellUrl=url.origin+shellPath;
+    const path=(external?externalPrefix:'/fixtures/')+fixture;
+    const fixtureUrl=url.origin+path;
+    const nearby=path.slice(0,path.lastIndexOf('/')+1);
+    let frame,shellPending=true,fixturePending=true;
+    await context.route('**/*',route=>{
+      const request=route.request(),target=new URL(request.url());
+      if(request.method()!=='GET'||target.origin!==url.origin||target.search) return route.abort();
+      if(request.isNavigationRequest()){
+        if(shellPending&&target.href===shellUrl&&request.frame()===page.mainFrame()){
+          shellPending=false;
+          return route.continue();
+        }
+        if(fixturePending&&target.href===fixtureUrl&&frame&&request.frame()===frame){
+          fixturePending=false;
+          return route.continue();
+        }
+        return route.abort();
+      }
+      const local=target.pathname.slice(nearby.length);
+      return assetKinds.has(request.resourceType())&&(repairAssets.has(target.pathname)||
+        (target.pathname.startsWith(nearby)&&safeAssetPath(local)&&assetExtension(local))) ? route.continue() : route.abort();
+    });
+    if(!(await page.goto(shellUrl))?.ok()) throw new Error('HARNESS_LOAD_FAILED');
+    frame=await (await page.locator('iframe').elementHandle()).contentFrame();
+    if(!(await frame.goto(fixtureUrl))?.ok()||frame.url()!==fixtureUrl) throw new Error('FIXTURE_LOAD_FAILED');
+    await frame.addScriptTag({url:url.origin+'/axe.min.js'});
+    return {page,frame,close:()=>context.close()};
+  } catch(error) { await context.close(); throw error; }
+}
 const shell='<!doctype html><meta charset="utf-8"><title>Evaluation harness</title><iframe title="Local fixture" sandbox="allow-scripts allow-same-origin" style="width:100%;height:95vh;border:0"></iframe>';
 const csp="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; worker-src 'none'; sandbox allow-scripts allow-same-origin";
 const limit=8*1024*1024;
@@ -87,5 +129,6 @@ export async function serve({fixtures, documents=[], dist='dist'}={}) {
   server.on('connect',(_req,socket)=>socket.destroy());
   await new Promise((resolve,reject) => { server.once('error',reject); server.listen(0,'127.0.0.1',resolve); });
   return { url:`http://127.0.0.1:${server.address().port}/`, externalSha256,
+    verifySources:async()=>{ for(const path of externalSha256.keys()) await externalFile(path); },
     close: () => new Promise((resolve,reject) => server.close(err => err ? reject(err) : resolve())) };
 }

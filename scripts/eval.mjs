@@ -9,8 +9,8 @@ import { runFixture } from './scenarios.mjs';
 import { localPath, serve } from './local.mjs';
 import { developmentFile, digest, git, loadScorer } from './score.mjs';
 import { mockProvider, openAIProvider, runAgent } from '../agent/core.mjs';
-import { makeRepairProvider } from '../agent/repair-transport.mjs';
-import { creditDevelopmentRepair, developmentRepairCount, localReserve, mockDevelopmentRepairProvider, runDevelopmentRepair } from './dev-eval.mjs';
+import { makeRepairProvider, parseRepairRequest } from '../agent/repair-transport.mjs';
+import { creditDevelopmentRepair, localReserve, mockDevelopmentRepairProvider, runDevelopmentRepair } from './dev-eval.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const require=createRequire(import.meta.url);
@@ -19,7 +19,7 @@ function parseArgs(argv) {
   const args=new Map();
   for (let i=0;i<argv.length;i+=2) {
     const [flag,value]=argv.slice(i,i+2);
-    if (!allowedFlags.has(flag) || args.has(flag) || !value || value.startsWith('--')) throw new Error('USAGE: npm run eval -- [--agent mock|live] [--repair mock|live OR --fixtures DIR --manifest FILE --out OUTSIDE_WORKTREE.jsonl]');
+    if (!allowedFlags.has(flag) || args.has(flag) || !value || value.startsWith('--')) throw new Error('USAGE: npm run eval -- [--agent mock|live] [--repair mock|live] [--fixtures DIR --manifest FILE --out OUTSIDE_WORKTREE.jsonl]');
     args.set(flag,value);
   }
   if (args.has('--fixtures')!==args.has('--manifest')) throw new Error('FIXTURES_AND_MANIFEST_REQUIRED_TOGETHER');
@@ -27,7 +27,7 @@ function parseArgs(argv) {
   if (!args.has('--fixtures') && args.has('--out')) throw new Error('OUT_ONLY_FOR_EXTERNAL');
   if(args.has('--agent') && !['mock','live'].includes(args.get('--agent')))throw new Error('AGENT_MODE_INVALID');
   if(args.has('--repair') && !['mock','live'].includes(args.get('--repair')))throw new Error('REPAIR_MODE_INVALID');
-  if(args.has('--repair') && args.has('--fixtures'))throw new Error('REPAIR_DEVELOPMENT_ONLY');
+  if(args.has('--repair') && args.has('--fixtures') && (args.get('--repair')!=='live' || args.get('--agent')!=='live'))throw new Error('EXTERNAL_REPAIR_REQUIRES_LIVE_DIAGNOSIS');
   if(args.get('--repair')==='live' && args.get('--agent')==='mock')throw new Error('LIVE_REPAIR_REQUIRES_LIVE_DIAGNOSIS');
 
   return args;
@@ -43,8 +43,18 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
   const reserve=localReserve(cacheRoot);
   const provider=mode==='mock'?mockProvider:mode==='live'?openAIProvider({env,reserve,fetcher}):null;
   const repairResponses=[];
-  const repairProvider=repairMode==='mock'?mockDevelopmentRepairProvider:repairMode==='live'?
-    makeRepairProvider({env,reserve,fetcher,onResponse:row=>repairResponses.push(row)}):null;
+  const liveRepairProvider=repairMode==='live'?makeRepairProvider({env,reserve,fetcher,onResponse:row=>repairResponses.push(row)}):null;
+  const repairProvider=repairMode==='mock'?mockDevelopmentRepairProvider:liveRepairProvider&& (request=>{
+    // The local driver uses nested task evidence; the API parser may expose the
+    // task as a top-level field. Normalize before reserving or dispatching.
+    try { parseRepairRequest(request); }
+    catch(error){
+      if(error.message!=='BOUNDED_REPAIR_REQUEST_REQUIRED') throw error;
+      const {kind,evidence:{task,...evidence}}=request;
+      return liveRepairProvider({kind:kind==='dialog'?'modal':kind,evidence,task});
+    }
+    return liveRepairProvider(request);
+  });
   const rubric=mode?await readFile(resolve(root,'RUBRIC.md'),'utf8'):null;
   let manifestPath,fixtures,out;
   if (development) {
@@ -67,7 +77,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
   let server,browser,page,log,path,stage,recorded=0;
   const totals={collector:{expected:0,detected:0,falsePositives:0},baseline:{expected:0,detected:0,falsePositives:0}};
   const agentTotals={pagesAvailable:0,accurate:0,falsePositives:0,classificationMismatch:0,verified:0,taskRecovered:0};
-  const repairTotals={expected:developmentRepairCount,recorded:0,verified:0,taskRecovered:0,providerResponses:0};
+  const repairTotals={expected:0,recorded:0,verified:0,taskRecovered:0,providerResponses:0};
   let repairUnavailable=false;
   const write=async row=>{await log.writeFile(JSON.stringify(row)+'\n');await log.sync();};
   try {
@@ -113,14 +123,16 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
           }});
           if(repairMode){
             const start=repairResponses.length;
-            repair=await runDevelopmentRepair({browser,base:server.url,key,fixture,agent,provider:async request=>{
+            repair=await runDevelopmentRepair({browser,base:server.url,fixture,external:!development,
+              raw:{findings:[...raw.findings,...(recheck?.findings??[])]},agent,provider:async request=>{
               const output=await repairProvider(request);
               if(repairMode==='live' && repairResponses.length!==start+1)throw new Error('MODEL_RESPONSE_UNACCOUNTED');
               return output;
             }});
             repair.verifiedConfirmedPairs=creditDevelopmentRepair(agent,repair);
             repair.providerResponses=repairResponses.slice(start);
-            repairTotals.recorded+=Number(repair.status!=='unsupported');
+            repairTotals.expected+=Number(repair.eligible===true);
+            repairTotals.recorded+=Number(repair.eligible===true&&repair.stage!=='baseline');
             repairTotals.verified+=Number(repair.verified);
             repairTotals.taskRecovered+=Number(repair.taskRecovered);
             repairTotals.providerResponses+=repair.providerResponses.length;
@@ -142,8 +154,16 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
       recorded++;
       onLine(`${key} collector=${score.collector.detected}/${score.collector.expected} axe=${score.baseline.detected}/${score.baseline.expected}${mode?` agent-${mode}=${agentMetrics.accurate??'unavailable'} fp=${agentMetrics.falsePositives??'unavailable'} verified=${agentMetrics.verified??'unavailable'} taskRecovered=${agentMetrics.taskRecovered??'unavailable'} denied=${agent.rejectedSteps} errors=${agent.errors.join(',')||'-'}${mode==='mock'?' (smoke only)':''}`:''}${repair?` repair-${repairMode}=${repair.status}${repair.error?` (${repair.error})`:''}`:''}`);
     }
-    const ok=recorded===scorer.plan.length&&(!mode||agentTotals.pagesAvailable===scorer.plan.length)&&!repairUnavailable;
-    await write({type:'complete',dataset,status:ok?'ok':'partial',recorded,expected:scorer.plan.length,totals,...(mode?{agentMode:mode,agentTotals}:{}),...(repairMode?{repairMode,repairTotals}:{}),externalSha256:Object.fromEntries(server.externalSha256)});
+    let sourceIntegrity='verified';
+    try {
+      if (digest(await readFile(manifestPath))!==scorer.manifestSha256) throw new Error('MANIFEST_CHANGED');
+      await server.verifySources();
+      if (development) for (const [path,hash] of Object.entries(runtimeSha256)) {
+        if (path.startsWith('dist/fixtures/')&&digest(await readFile(resolve(root,path.slice(5))))!==hash) throw new Error('DEVELOPMENT_FIXTURE_CHANGED');
+      }
+    } catch { sourceIntegrity='failed'; }
+    const ok=recorded===scorer.plan.length&&(!mode||agentTotals.pagesAvailable===scorer.plan.length)&&!repairUnavailable&&sourceIntegrity==='verified';
+    await write({type:'complete',dataset,status:ok?'ok':'partial',recorded,expected:scorer.plan.length,totals,sourceIntegrity,...(mode?{agentMode:mode,agentTotals}:{}),...(repairMode?{repairMode,repairTotals}:{}),externalSha256:Object.fromEntries(server.externalSha256)});
     return {path,ok};
   } finally {
     try { await browser?.close(); }

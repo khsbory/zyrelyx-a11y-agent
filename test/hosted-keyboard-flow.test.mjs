@@ -10,7 +10,7 @@ const hypothesis = (check,target) => ({check,target,severity:2,evidenceId:'S1',q
 const hostedHeaders=Object.fromEntries(JSON.parse(await readFile(new URL('../vercel.json',import.meta.url),'utf8'))
   .headers.find(row=>row.source==='/(.*)').headers.map(({key,value})=>[key.toLowerCase(),value]));
 
-async function setup(t, {hypotheses=[],recipe='form-name-validation',mode='LIVE_HYPOTHESES_ONLY',onHypothesize}={}) {
+async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHESES_ONLY',onHypothesize}={}) {
   const server=await serve();
   const browser=await chromium.launch().catch(async error=>{await server.close(); throw error;});
   t.after(async()=>{await browser.close(); await server.close();});
@@ -28,8 +28,15 @@ async function setup(t, {hypotheses=[],recipe='form-name-validation',mode='LIVE_
     calls.push({path:url.pathname,body:route.request().postDataJSON()});
     if(url.pathname==='/api/hypothesize') {await onHypothesize?.(page); return route.fulfill({json:{mode,hypotheses,steps:[],verified:true}});}
     assert.equal(url.pathname,'/api/repair');
-    parseRepairRequest(calls.at(-1).body);
-    return route.fulfill({json:{mode:'LIVE_REPAIR_PROPOSAL',proposal:{recipe},budget:[{globalBefore:1,globalAfter:2,ipBefore:1,ipAfter:2}],verified:true,taskRecovered:true}});
+    const input=calls.at(-1).body;
+    parseRepairRequest(input);
+    const {kind,task,evidence}=input;
+    const op=(op,target,related=null,value=null)=>({op,target,related,value});
+    const label=evidence.nodes.find(n=>n.purposes.includes('label'))?.selector;
+    const operations=invalidProposal?[op('dialogize','#unlisted','#unlisted','#unlisted')]:kind==='form'?
+      [op('linkLabel',task.field,label),op('markInvalidAndDescribe',task.field,task.error),op('focusFirstInvalidOnSubmit',task.form)]:
+      [op('dialogize',task.container,task.opener,task.title)];
+    return route.fulfill({json:{mode:'LIVE_REPAIR_PROPOSAL',proposal:{operations},budget:[{globalBefore:1,globalAfter:2,ipBefore:1,ipAfter:2}],verified:true,taskRecovered:true}});
   });
   await page.goto(server.url);
   const press=async name=>{
@@ -62,9 +69,9 @@ test('hosted form confirms exact live findings, presents a diff, and verifies tr
   assert.deepEqual(calls.map(x=>x.path),['/api/hypothesize','/api/repair']);
   assert.deepEqual(Object.keys(calls[0].body).sort(),['initial','observations']);
   assert.equal(calls[0].body.observations[0].formMode,'invalid');
-  assert.deepEqual(Object.keys(calls[1].body).sort(),['candidates','evidence','kind']);
+  assert.deepEqual(Object.keys(calls[1].body).sort(),['evidence','kind','task']);
   assert.equal(calls[1].body.kind,'form');
-  assert.deepEqual(calls[1].body.candidates,['form-name-validation']);
+  assert.equal(calls[1].body.task.field,'#email');
   assert.ok(calls[1].body.evidence && JSON.stringify(calls[1].body.evidence).length<8000);
   const before=await result(page);
   assert.equal(before.verified,false);
@@ -98,7 +105,7 @@ test('hosted form confirms exact live findings, presents a diff, and verifies tr
 });
 
 test('hosted modal reopens by keyboard, verifies both Tab wraps, and returns focus',async t=>{
-  const {page,press,frame,calls,status}=await setup(t,{recipe:'modal-name-focus',hypotheses:[hypothesis('dialog-name','#preferences')]});
+  const {page,press,frame,calls,status}=await setup(t,{hypotheses:[hypothesis('dialog-name','#preferences')]});
   await status('Fixture ready.');
   await page.getByLabel('Synthetic fixture').selectOption('modal');
   await press('Load fixture');
@@ -111,7 +118,7 @@ test('hosted modal reopens by keyboard, verifies both Tab wraps, and returns foc
   assert.equal(observation?.dialog?.target,'#preferences','the live model input must identify the opened dialog');
   assert.equal(observation.focus.after,'#open-dialog');
   assert.equal(calls[1].body.kind,'modal');
-  assert.deepEqual(calls[1].body.candidates,['modal-name-focus']);
+  assert.equal(calls[1].body.task.container,'#preferences');
   assert.deepEqual((await result(page)).confirmedFindings,[{check:'dialog-name',target:'#preferences'}]);
   assert.equal(await frame.getByRole('dialog',{name:'Preferences'}).count(),0);
   await press('Apply proposed repair');
@@ -131,8 +138,7 @@ test('hosted modal reopens by keyboard, verifies both Tab wraps, and returns foc
   await status(/now close/i);
   assert.equal(await focus('first-dialog'),true);
   assert.equal((await result(page)).taskRecovered,false);
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
   await status(/Verified.*task recovered/i);
   const repaired=await result(page);
   assert.equal(repaired.verified,true);
@@ -165,8 +171,8 @@ test('a replay never requests a live repair or verifies the current fixture',asy
   assert.equal(await flow.frame.getByRole('textbox',{name:'Email address'}).count(),0);
 });
 
-test('an unexpected repair recipe is never offered for application',async t=>{
-  const flow=await setup(t,{recipe:'modal-name-focus',hypotheses:[hypothesis('field-name','#email')]});
+test('an ungrounded repair selector is never offered for application',async t=>{
+  const flow=await setup(t,{invalidProposal:true,hypotheses:[hypothesis('field-name','#email')]});
   await startForm(flow);
   await flow.status(/No edit was applied/);
   assert.equal(await flow.page.getByRole('button',{name:'Apply proposed repair'}).count(),0);

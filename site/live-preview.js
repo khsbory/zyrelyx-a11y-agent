@@ -14,23 +14,16 @@ async function loadRecording(payload,fetcher) {
   return {mode:'REPLAY',code:payload.code??'MODEL_UNAVAILABLE',currentFixtureVerified:false,recording};
 }
 
-const recipes=new Map([['form','form-name-validation'],['modal','modal-name-focus']]);
-export const supportsLiveRepair=kind=>recipes.has(kind);
+export const supportsLiveRepair=kind=>kind==='form'||kind==='modal';
 const pair=({check,target})=>JSON.stringify([check,target]);
 const encoder=new TextEncoder();
 const showDiff=diff=>typeof diff==='string'?diff:JSON.stringify(diff,null,2);
 const baselineGuide={
-  form:'Baseline: leave the email empty, press Tab to Send, then Enter.',
-  modal:'Baseline: press Enter on Open preferences.',
+  form:'Baseline: leave the field empty, tab to the submit button, then press Enter.',
+  modal:'Baseline: press Enter on the dialog opener.',
 };
 const restartModal='Press Escape to close the baseline dialog before retesting.';
-const modalSteps=[
-  {key:'Escape',target:'first-dialog',focus:'open-dialog',hidden:true,next:'Now press Enter to open preferences.'},
-  {key:'Enter',target:'open-dialog',focus:'first-dialog',hidden:false,next:'Press Shift+Tab to check the backward wrap.'},
-  {key:'Tab',shift:true,target:'first-dialog',focus:'close-dialog',hidden:false,next:'Press Tab to check the forward wrap.'},
-  {key:'Tab',target:'close-dialog',focus:'first-dialog',hidden:false,next:'Now close the dialog: press Tab to Close preferences, then Enter.'},
-  {key:'Enter',target:'close-dialog',focus:'open-dialog',hidden:true},
-];
+
 
 export async function requestProposal(input,signal,fetcher=globalThis.fetch) {
   const body=JSON.stringify(input);
@@ -42,7 +35,7 @@ export async function requestProposal(input,signal,fetcher=globalThis.fetch) {
   const packet=await response.json();
   if(response.status===429 && packet?.code==='MODEL_BUDGET_EXHAUSTED') return loadRecording(packet,fetcher);
   if(!response.ok || packet?.mode!=='LIVE_REPAIR_PROPOSAL' || !packet.budget || typeof packet.budget!=='object' ||
-     !packet.proposal || Object.keys(packet.proposal).join()!=='recipe' || !input.candidates.includes(packet.proposal.recipe)) {
+     !packet.proposal || Object.keys(packet.proposal).join()!=='operations' || !Array.isArray(packet.proposal.operations)) {
     throw new Error('REPAIR_PROPOSAL_UNAVAILABLE');
   }
   return {proposal:packet.proposal,budget:packet.budget};
@@ -118,6 +111,8 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
       const [doc,helper,collector]=await Promise.all([reload(s),import('./dev-repair.js'),import('./collector.js')]);
       if(!isCurrent(s))return;
       s.doc=doc; s.helper=helper; s.collector=collector;
+      s.task=helper.collectRepair(doc,kind).task;
+      if(!s.task)return fail(s,'No unambiguous keyboard task was found.');
       s.initial=(await collector.snapshotFixture(doc)).elements;
       if(!selected(s))return;
       phase(s,'baseline-ready',baselineGuide[kind],baseline);
@@ -126,25 +121,39 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
   function listen(s,onKey) {
     s.stop?.();
     const controller=new AbortController();
-    s.doc.addEventListener('keydown',event=>{
+    // Observe before the repair's document-capture default-action guard.
+    s.doc.defaultView.addEventListener('keydown',event=>{
       if(selected(s) && event.isTrusted && !event.repeat && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey)onKey(event);
     },{capture:true,signal:controller.signal});
+    s.keySignal=controller.signal;
     s.stop=()=>{controller.abort(); s.probe?.abort();};
   }
   const later=(s,callback)=>setTimeout(()=>{if(selected(s))callback();},0);
-  const activate=(event,id)=>event.target.id===id && event.key==='Enter' && !event.shiftKey;
+  function afterKey(s,keyDown,callback) {
+    const win=s.doc.defaultView;
+    const sequence=keyDown.code||keyDown.key;
+    const released=event=>{
+      if(!event.isTrusted || (event.code||event.key)!==sequence)return;
+      win.removeEventListener('keyup',released,true);
+      later(s,callback);
+    };
+    win.addEventListener('keyup',released,{capture:true,signal:s.keySignal});
+  }
+  const node=(s,selector)=>selector?s.doc.querySelector(selector):null;
+  const visible=el=>!!el?.checkVisibility({visibilityProperty:true});
+  const activate=(s,event,selector)=>event.target===node(s,selector) && event.key==='Enter' && !event.shiftKey;
 
   baseline.addEventListener('click',()=>{
     const s=session;
     if(!s || s.phase!=='baseline-ready' || !selected(s))return;
-    const form=s.kind==='form', trigger=form?'send':'open-dialog';
-    const entry=s.doc.getElementById(form?'email':trigger);
+    const form=s.kind==='form', trigger=form?s.task.submit:s.task.opener;
+    const entry=node(s,form?s.task.field:trigger);
     if(!entry)return fail(s,'Baseline keyboard target unavailable. Reset and try again.');
     phase(s,'baseline',baselineGuide[s.kind]);
     listen(s,event=>{
-      if(s.probe || !activate(event,trigger))return;
+      if(s.probe || !activate(s,event,trigger))return;
       try {
-        s.probe=s.collector.beginProbe(s.doc,`#${trigger}`);
+        s.probe=s.collector.beginProbe(s.doc,trigger);
         later(s,()=>{
           try {
             const probe=s.probe.end();
@@ -160,13 +169,13 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
   async function analyze(s,trigger,probe) {
     const form=s.kind==='form';
     try {
-      const effect=s.doc.getElementById(form?'email-error':'preferences');
-      if(!effect || effect.hidden || !probe.evidence.changed || (form && s.doc.getElementById('email')?.validity.valid)) {
+      const effect=node(s,form?s.task.error:s.task.container);
+      if((effect&&!visible(effect)) || (!form&&!effect) || (form && node(s,s.task.field)?.validity.valid)) {
         return fail(s,'Baseline issue was not reproduced. Reset and try again.');
       }
       const observed=s.helper.collectRepair(s.doc,s.kind);
       const dialog=probe.dialog ?? (probe.openedDialog && s.collector.getDialogState(s.doc,probe.openedDialog));
-      const observation={target:`#${trigger}`,action:'Enter',formMode:form?'invalid':null,evidence:probe.evidence,dialog};
+      const observation={target:trigger,action:'Enter',formMode:form?'invalid':null,evidence:probe.evidence,dialog};
       const modelEvidence={initial:s.initial,observations:[observation]};
       if(encoder.encode(JSON.stringify(modelEvidence)).length>48000)throw new Error('EVIDENCE_TOO_LARGE');
       phase(s,'hypotheses','Requesting live hypotheses from fresh keyboard evidence.',reset);
@@ -190,10 +199,10 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
         .map(({check,target})=>({check,target}));
       s.result.confirmedFindings=confirmed;
       display(s);
-      const candidates=local.candidates.filter(recipe=>recipe===recipes.get(s.kind));
-      if(!confirmed.length || candidates.length!==1) return fail(s,'No live hypothesis matched a fresh repairable check and target. No repair was requested.');
+      if(!confirmed.length || !local.task) return fail(s,'No live hypothesis matched a fresh repairable check and target. No repair was requested.');
       phase(s,'request','Requesting a bounded live repair proposal for the confirmed finding.');
-      const response=await requestProposal({kind:s.kind,candidates,evidence:local.evidence},s.abort.signal);
+      const task=s.kind==='form'?{...local.task,valid:null,invalid:null}:local.task;
+      const response=await requestProposal({kind:s.kind,evidence:{nodes:local.nodes,findings:confirmed},task},s.abort.signal);
       if(!selected(s))return;
       if(response.mode==='REPLAY') {
         s.result={mode:'REPLAY',recorded:response,currentFixtureVerified:false,verified:false,taskRecovered:false};
@@ -202,8 +211,10 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
         return;
       }
       if(response.mode==='UNAVAILABLE')return fail(s,'Repair quota reached and replay unavailable. No edit was applied.');
+      if(!response.proposal.operations.length)return fail(s,'The model declined to propose a repair. No edit was applied.');
       s.response=response;
-      s.edit=s.helper.prepareRepair(s.doc,s.kind,response.proposal);
+      s.grounds=local;
+      s.edit=s.helper.prepareRepair(s.doc,s.kind,response.proposal,local);
       diff.textContent=showDiff(s.edit.diff);
       s.result={...s.result,mode:'LIVE_REPAIR_PROPOSAL',...response};
       display(s);
@@ -217,13 +228,13 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
     try {
       const current=s.helper.collectRepair(s.doc,s.kind);
       const stillPresent=new Set(current.findings.map(pair));
-      const currentEdit=s.helper.prepareRepair(s.doc,s.kind,s.response.proposal);
-      if(!current.candidates.includes(s.response.proposal.recipe) || !s.result.confirmedFindings.every(f=>stillPresent.has(pair(f))) ||
+      const currentEdit=s.helper.prepareRepair(s.doc,s.kind,s.response.proposal,s.grounds);
+      if(!s.result.confirmedFindings.every(f=>stillPresent.has(pair(f))) ||
          showDiff(currentEdit.diff)!==diff.textContent)return fail(s,'The fixture changed after review. No edit was applied; reset to try again.');
       // Keep the reviewed edit: its apply() also checks original DOM node identity.
       s.applied=true;
       s.edit.apply();
-      phase(s,'retest-ready',s.kind==='form'?'Repair applied, not yet verified. Leave email empty, press Tab to Send, then Enter.':`Repair applied, not yet verified. ${restartModal}`,retest);
+      phase(s,'retest-ready',s.kind==='form'?'Repair applied, not yet verified. Start with an invalid value.':`Repair applied, not yet verified. ${restartModal}`,retest);
     } catch {fail(s,'The repair could not be applied. Reset to try again.');}
   });
 
@@ -242,22 +253,30 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
   }
 
   function retestModal(s) {
-    const dialog=s.doc.getElementById('preferences');
-    const first=s.doc.getElementById('first-dialog');
-    if(!dialog || dialog.hidden || !first)return fail(s,'The open dialog is unavailable. The repair was discarded.');
+    const {container,opener,first:firstSelector,last,close}=s.task;
+    const dialog=node(s,container),first=node(s,firstSelector);
+    if(!visible(dialog) || !first)return fail(s,'The open dialog is unavailable. The repair was discarded.');
     phase(s,'retest',restartModal);
     first.focus();
+    const modalSteps=[
+      {key:'Escape',within:true,focus:opener,hidden:true,next:'Now press Enter to open the dialog.'},
+      {key:'Enter',target:opener,focus:firstSelector,hidden:false,next:'Press Shift+Tab to check the backward wrap.'},
+      {key:'Tab',shift:true,target:firstSelector,focus:last,hidden:false,next:'Press Tab to check the forward wrap.'},
+      {key:'Tab',target:last,focus:firstSelector,hidden:false,next:'Now close the dialog: press Escape or tab to its close button and press Enter.'},
+      {close:true,focus:opener,hidden:true},
+    ];
     let index=0, pending=false;
     listen(s,event=>{
       if(pending || s.phase!=='retest')return;
       const step=modalSteps[index];
-      const matches=event.key===step.key && event.shiftKey===!!step.shift && event.target.id===step.target;
-      const closesEarly=index>0 && (event.key==='Escape' || activate(event,'close-dialog'));
+      const closure=dialog.contains(event.target)&&(event.key==='Escape'||activate(s,event,close));
+      const matches=step.close?closure:event.key===step.key && event.shiftKey===!!step.shift && (step.within?dialog.contains(event.target):event.target===node(s,step.target));
+      const closesEarly=index>0 && closure;
       if(!matches && !closesEarly)return;
       pending=true;
-      later(s,()=>{
+      afterKey(s,event,()=>{
         pending=false;
-        if(!matches || dialog.hidden!==step.hidden || s.doc.activeElement?.id!==step.focus) {
+        if(!matches || visible(dialog)===step.hidden || s.doc.activeElement!==node(s,step.focus)) {
           return fail(s,'The dialog did not complete the guided focus sequence. The repair was discarded.');
         }
         index++;
@@ -271,15 +290,15 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
     const s=session;
     if(!s || s.phase!=='retest-ready' || !selected(s))return;
     if(s.kind==='modal')return retestModal(s);
-    const entry=s.doc.getElementById('email');
+    const entry=node(s,s.task.field);
     if(!entry)return fail(s,'Keyboard target unavailable. The repair was discarded.');
-    phase(s,'retest','Repaired form: leave email empty, press Tab to Send, then Enter.');
+    phase(s,'retest',`Repaired form: ${s.task.invalid?'enter the invalid sample '+s.task.invalid:'leave the field empty'}, tab to submit, then press Enter.`);
     entry.focus();
     let invalidSeen=false, pending=false;
     listen(s,event=>{
-      if(pending || s.phase!=='retest' || !activate(event,'send'))return;
+      if(pending || s.phase!=='retest' || !activate(s,event,s.task.submit))return;
       pending=true;
-      later(s,()=>{
+      afterKey(s,event,()=>{
         pending=false;
         try {
           if(!invalidSeen) {
@@ -287,7 +306,7 @@ export function attachLiveFlow({iframe,status,results,live,sync}) {
               return fail(s,'The invalid submission did not return to the field. The repair was discarded.');
             }
             invalidSeen=true;
-            return phase(s,'retest','Now correct the address with test@example.invalid, press Tab to Send, then Enter.');
+            return phase(s,'retest',`Now correct the address or field with the valid sample ${s.task.valid}, tab to submit, then press Enter.`);
           }
           if(!entry.validity.valid)return;
           verify(s);
