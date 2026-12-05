@@ -169,6 +169,26 @@ test('a successful hypothesis retry returns both atomic receipts in dispatch ord
   assert.deepEqual(seen.calls.map(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? 'budget' : 'model'), ['budget', 'model', 'budget', 'model']);
 });
 
+test('guided diagnosis never dispatches a schema retry', async () => {
+  const seen = localTransport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis([1, 8, 9, 1, 2]) : model({ malformed: true }));
+  const handler = makeHandler({env, fetcher: seen.fetcher, readReplay: async () => ''});
+  const out = await invoke(handler, {headers: {'x-fixproof-guided': '1'}});
+  assert.deepEqual([out.code, out.payload], [503, {code: 'MODEL_SCHEMA'}]);
+  assert.deepEqual(seen.calls.map(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? 'budget' : 'model'), ['budget', 'model']);
+});
+
+test('invalid guided diagnosis headers fail before storage, model or replay', async () => {
+  const seen = localTransport(() => { throw new Error('unexpected transport'); });
+  let replayReads = 0;
+  const handler = makeHandler({env, fetcher: seen.fetcher, readReplay: async () => { replayReads++; }});
+  for (const flag of ['0', '', ' 1 ', '1, 1', ['1'], true, null]) {
+    const out = await invoke(handler, {headers: {'x-fixproof-guided': flag}});
+    assert.deepEqual([out.code, out.payload], [400, {code: 'INVALID_GUIDED_HEADER'}]);
+  }
+  assert.deepEqual(seen.calls, []);
+  assert.equal(replayReads, 0);
+});
+
 test('parallel requests across handlers share one admission gate per model attempt', async () => {
   // Mock the Redis REST boundary's atomic reservation result, not the handler.
   const counters = new Map();

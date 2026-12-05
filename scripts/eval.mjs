@@ -104,6 +104,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
   let rulesFallbackPages=0;
   const probeTotals=emptyProbeTotals();
   const repairTotals={expected:0,recorded:0,verified:0,taskRecovered:0,providerResponses:0,confirmedPairs:0,pairStatuses:{},reasons:{}};
+  let firstVerified=0,retryVerified=0;
   let verifiedManifestPairs=0;
   const repairs=[];
   const write=async row=>{await log.writeFile(JSON.stringify(row)+'\n');await log.sync();};
@@ -155,16 +156,16 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
             return recheck;
           }});
           if(repairMode){
-            const start=repairResponses.length;
             repair=await runRepair({browser,base:server.url,fixture,external:!development,
-              raw,recheck:recheckRaw,agent,provider:async request=>{
+              raw,recheck:recheckRaw,agent,provider:async (request,onReceipt)=>{
               const receiptStart=repairResponses.length;
-              const output=await repairProvider(request);
-              if(repairMode==='live' && repairResponses.length!==receiptStart+1)throw new Error('MODEL_RESPONSE_UNACCOUNTED');
-              return output;
+              try {
+                const output=await repairProvider(request);
+                if(repairMode==='live' && repairResponses.length!==receiptStart+1)throw new Error('MODEL_RESPONSE_UNACCOUNTED');
+                return output;
+              } finally { for(const receipt of repairResponses.slice(receiptStart)) onReceipt(receipt); }
             }});
             repair.verifiedConfirmedPairs=creditDevelopmentRepair(agent,repair);
-            repair.providerResponses=repairResponses.slice(start);
           }
           agentMetrics=scorer.agentScore(key,agent);
           if(repair&&agentMetrics.status==='ok') agentMetrics.taskRecovered=repair.recoveredTaskCount;
@@ -194,12 +195,15 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
       const hitIds=new Set((score.hybrid?.hits??[]).map(({check,target})=>JSON.stringify([check,target])));
       const manifestRepairs=repair?.verifiedConfirmedPairs.filter(({check,target})=>hitIds.has(JSON.stringify([check,target])));
       await write({type:'page',key,fixture,...score,raw,...(mode?{agent,agentMetrics,recheck,probeTotals:pageProbes}: {}),
-        ...(repair?{repair,repairRollup:{...summarizeRepairs([repair],1),verifiedManifestPairs:manifestRepairs.length},manifestRepairs}:{})});
+        ...(repair?{repair,repairRollup:{...summarizeRepairs([repair],1),verifiedManifestPairs:manifestRepairs.length,
+          firstVerified:repair.firstVerified,retryVerified:repair.retryVerified},manifestRepairs}:{})});
       if(pageProbes) for(const [name,count] of Object.entries(pageProbes)) probeTotals[name]+=count;
       if(repair){
         verifiedManifestPairs+=manifestRepairs.length;
+        firstVerified+=repair.firstVerified;
+        retryVerified+=repair.retryVerified;
         repairs.push({status:repair.status,pairStatuses:repair.pairStatuses});
-        const eligible=repair.attempts.filter(attempt=>attempt.eligible);
+        const eligible=repair.attempts.filter(attempt=>attempt.attemptNumber===1&&attempt.eligible);
         repairTotals.expected+=eligible.length;
         repairTotals.recorded+=eligible.filter(attempt=>attempt.stage!=='baseline').length;
         repairTotals.verified+=repair.verifiedConfirmedPairs.length;
@@ -223,7 +227,7 @@ export async function runEvaluation(argv,{env=process.env,fetcher=globalThis.fet
         if (path.startsWith('dist/fixtures/')&&digest(await readFile(resolve(root,path.slice(5))))!==hash) throw new Error('DEVELOPMENT_FIXTURE_CHANGED');
       }
     } catch { sourceIntegrity='failed'; }
-    const repairRollup=repairMode?{...summarizeRepairs(repairs,scorer.plan.length),verifiedManifestPairs}:null;
+    const repairRollup=repairMode?{...summarizeRepairs(repairs,scorer.plan.length),verifiedManifestPairs,firstVerified,retryVerified}:null;
     const ok=recorded===scorer.plan.length&&(!mode||agentTotals.pagesAvailable+rulesFallbackPages===scorer.plan.length)&&
       !probeTotals.errors&&!probeTotals.skipped&&!repairRollup?.pages.unavailable&&sourceIntegrity==='verified';
     await write({type:'complete',dataset,status:ok?'ok':'partial',recorded,expected:scorer.plan.length,totals,sourceIntegrity,...(mode?{agentMode:mode,agentTotals,probeTotals,rulesFallbackPages}:{}),...(repairMode?{...repairScope,repairTotals,repairRollup}:{}),externalSha256:Object.fromEntries(server.externalSha256)});

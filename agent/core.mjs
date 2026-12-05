@@ -84,14 +84,15 @@ export async function mockProvider({evidence}) {
   const row=evidence.find(r=>r.vector?.visible && r.vector.role==='textbox' && r.vector.name==='');
   return JSON.stringify({hypotheses:row?[{target:row.target,check:'field-name',severity:4,evidenceId:row.id,quote:'"name":""'}]:[],steps:[]});
 }
-export async function runAgent({raw,rubric,provider,reprobe,schemaFallback=false}) {
+export async function runAgent({raw,rubric,provider,reprobe,schemaFallback=false,maxAttempts=2}) {
+  if(maxAttempts!==1&&maxAttempts!==2)throw new RangeError('INVALID_MAX_ATTEMPTS');
   const evidence=getEvidence(raw);
   const allowedSteps=getAllowedSteps(evidence);
   let packet,recovered,feedback=[],received=false,returnedSteps=0,strictComplete=false;
   const merge=(a,b,key,n)=>[...new Map([...b,...a].map(o=>[key(o),o])).values()].slice(0,n);
   const mergePackets=(a,b)=>({hypotheses:merge(a?.hypotheses??[],b.hypotheses,idOf,12),steps:merge(a?.steps??[],b.steps,stepKey,5)});
   const errors=[],stepRejections=[],hypothesisRejections=[];
-  for(let attempt=0;attempt<2;attempt++){
+  for(let attempt=0;attempt<maxAttempts;attempt++){
     let response;
     try {
       response=await provider({evidence,rubric,allowedSteps,feedback,previous:feedback.length?received:undefined});

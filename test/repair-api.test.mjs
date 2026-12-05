@@ -57,6 +57,50 @@ test('repair exposes an unverified operation proposal and the Redis reservation 
   assert.deepEqual(JSON.parse(provider.data.messages[1].content), body);
 });
 
+test('repair sends typed verifier feedback as data in exactly one charged dispatch', async () => {
+  const feedback = { reason: 'CHECKS_REMAIN', remaining: [{ check: 'field-name', target: '#field' }] };
+  const raw = { ...body, feedback };
+  const seen = transport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis([1, 11, 12, 2, 3]) : model(named));
+  const response = await invoke(makeRepair({ ...config, fetcher: seen.fetcher }), { raw: JSON.stringify(raw) });
+  assert.equal(response.code, 200);
+  assert.deepEqual(response.payload, { mode: 'LIVE_REPAIR_PROPOSAL', proposal: named, verified: false,
+    budget: [{ globalBefore: 11, globalAfter: 12, ipBefore: 2, ipAfter: 3 }] });
+  assert.equal(seen.calls.length, 2);
+  assert.equal(seen.calls[0].url, env.FIXPROOF_BUDGET_REDIS_URL);
+  const [system, user] = seen.calls[1].data.messages;
+  assert.equal(user.role, 'user');
+  assert.deepEqual(JSON.parse(user.content), raw);
+  assert.equal(system.role, 'system');
+  assert.match(system.content, /address the prior failure.*existing allowed operations/i);
+  assert.doesNotMatch(system.content, /CHECKS_REMAIN/);
+});
+
+test('repair enforces feedback bounds and exact grounded pair shapes before reserving', async () => {
+  const seen = transport(c => c.url === env.FIXPROOF_BUDGET_REDIS_URL ? redis([1, 0, 1, 0, 1]) : model(named));
+  const handler = makeRepair({ ...config, fetcher: seen.fetcher });
+  const reason = 'TASK_NOT_RECOVERED';
+  const remaining = Array.from({ length: 12 }, (_, i) => ({ check: `check-${i}`, target: '#field' }));
+  for (const feedback of [
+    null, [], {}, { reason }, { reason, remaining, extra: false }, { reason, remaining: 'none' },
+    ...['', 'x'.repeat(129), 'A'.repeat(65), 'TASK_NOT_RECOVERED\n', 'try this instead'].map(reason => ({ reason, remaining })),
+    ...[[...remaining, remaining[0]], new Array(1), [{ ...remaining[0], extra: true }],
+      [{ check: 'field-name', target: '#invented' }], [{ check: 'field-name', target: ' #field' }],
+      [{ check: 'field-name', target: '#field ' }], [{ check: '', target: '#field' }],
+      [{ check: 'check\n', target: '#field' }], [{ check: 'c'.repeat(97), target: '#field' }],
+    ].map(remaining => ({ reason, remaining })),
+  ]) {
+    const out = await invoke(handler, { raw: { ...body, feedback } });
+    assert.deepEqual([out.code, out.payload], [400, { code: 'BOUNDED_REPAIR_REQUEST_REQUIRED' }]);
+  }
+  const duplicate = `{"feedback":{"reason":"${reason}","r\\u0065ason":"${reason}","remaining":[]},${JSON.stringify(body).slice(1)}`;
+  assert.equal((await invoke(handler, { raw: duplicate })).code, 400);
+  assert.deepEqual(seen.calls, []);
+  for (const rows of [[], remaining]) {
+    const out = await invoke(handler, { raw: { ...body, feedback: { reason, remaining: rows } } });
+    assert.equal(out.code, 200);
+  }
+});
+
 test('malformed, oversized or legacy request evidence never dispatches', async () => {
   const seen = transport(() => { throw new Error('unexpected transport'); });
   const handler = makeRepair({ ...config, fetcher: seen.fetcher });

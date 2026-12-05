@@ -216,14 +216,12 @@ const namingOps=new Set(['linkLabel','setAccessibleName']);
 const formGap=task=>!task.error?'FORM_ERROR_SOURCE_UNGROUNDED':!task.submit?'FORM_SUBMIT_UNGROUNDED':
   typeof task.invalid!=='string'?'FORM_INVALID_SAMPLE_UNAVAILABLE':typeof task.valid!=='string'?'FORM_VALID_SAMPLE_UNAVAILABLE':null;
 
-async function attemptRepair(lease,{kind,rows,hints},provider){
+async function prepareAttempt(lease,{kind,rows,hints}){
   const isGeneric=kind==='generic';
-  let baselinePage,repairedPage,baseline,proposal,diff,repaired,attempted,eligible=false,stage='baseline';
-  let grounded=[], grounds, taskKey, gap;
-  let applied=false;
-  const details=()=>({kind,grounded,eligible,stage,baseline,proposal,diff,repaired,attempted,taskKey,gap});
+  let baselinePage,baseline,grounds,taskKey,gap;
+  const details=()=>({kind,grounded:[],stage:'baseline',baseline,taskKey,gap});
   const unsupported=reason=>empty('unsupported',{...details(),reason});
-  try {
+  const collectBaseline=async()=>{
     baselinePage=await openRepairFixture(lease);
     const collectArgs=isGeneric ? {finding:rows[0],observations:hints.observations} : {hints};
     if(isGeneric&&rows[0].check==='pressed-state'&&hints.observations.some(row=>row.target===rows[0].target&&row.action==='pointer')){
@@ -268,8 +266,6 @@ async function attemptRepair(lease,{kind,rows,hints},provider){
       grounds={nodes,task,hints};
       taskKey=JSON.stringify(kind==='form'?[kind,task.form,task.field,task.submit]:[kind,task.container,task.opener]);
     }
-    await baselinePage.close();
-    baselinePage=undefined;
     const nodes=new Map();
     for(const node of grounds.nodes) nodes.set(node.selector,{...nodes.get(node.selector),...node});
     const selectors=new Set(nodes.keys());
@@ -277,12 +273,42 @@ async function attemptRepair(lease,{kind,rows,hints},provider){
       [...hints.findings,...initial.findings,...(baseline.observation?.findings??[]),...rows])
       .filter(row=>row.target===rows[0].target&&selectors.has(row.target)).map(pair));
     if(!findings.length) return unsupported('REPAIR_FINDING_TARGET_UNGROUNDED');
-    grounded=rows.filter(row=>findings.some(finding=>id(row)===id(finding))).map(pair);
-    eligible=true;
-    stage='proposal';
+    const grounded=rows.filter(row=>findings.some(finding=>id(row)===id(finding))).map(pair);
     // Raw observations and form samples are used only inside the local lease.
-    proposal=await provider({kind:kind==='dialog'?'modal':kind,evidence:{nodes:[...nodes.values()],findings},
-      task:kind==='form'?{...task,valid:null,invalid:null}:task});
+    const request={kind:kind==='dialog'?'modal':kind,evidence:{nodes:[...nodes.values()],findings},
+      task:kind==='form'?{...task,valid:null,invalid:null}:task};
+    return {request,grounded,grounds,baseline,task,taskKey,gap,staticOnly,hints,kind};
+  };
+  let result;
+  try { result=await collectBaseline(); }
+  catch(error) {
+    const reason=errorCode(error)??'REPAIR_BROWSER_ERROR';
+    result=empty('unavailable',{...details(),error:reason,reason});
+  }
+  try { await baselinePage?.close(); }
+  catch {
+    const reason='REPAIR_CLEANUP_FAILED';
+    return empty('unavailable',{...details(),reason,error:reason});
+  }
+  return result;
+}
+
+const errorCode=error=>/\b((?:MODEL|REPAIR|BOUNDED|GENERIC_REPAIR)_[A-Z0-9_]+)\b/.exec(error?.message)?.[1];
+
+async function verifyAttempt(lease,prepared,provider,feedback){
+  const {kind,grounded,grounds,baseline,task,taskKey,gap,staticOnly,hints,request}=prepared;
+  const isGeneric=kind==='generic',providerResponses=[];
+  let repairedPage,proposal,diff,repaired,attempted,final,finalAudit,newIssues,verificationReason;
+  let stage='proposal',applied=false,rollbackCompleted=false;
+  const details=()=>({kind,grounded,eligible:true,stage,baseline,proposal,diff,repaired,attempted,taskKey,gap,
+    newIssues,final,finalAudit,rollbackCompleted,verificationReason,providerResponses,...(feedback&&{feedback})});
+  const rollback=async()=>{
+    final=await call(repairedPage.page,kind,'rollback',null,grounds);
+    finalAudit=await call(repairedPage.page,kind,'scan');
+    rollbackCompleted=true;
+  };
+  const execute=async()=>{
+    proposal=await provider(structuredClone(feedback?{...request,feedback}:request),receipt=>providerResponses.push(receipt));
     if(!proposal||!Array.isArray(proposal.operations)) throw new Error('MODEL_SCHEMA');
     if(!proposal.operations.length) return empty('abstained',{...details(),reason:'MODEL_ABSTAINED'});
     stage='prepare';
@@ -297,7 +323,7 @@ async function attemptRepair(lease,{kind,rows,hints},provider){
     repaired=isGeneric ? await genericRun(repairedPage,grounds) : staticOnly ? await staticRun(repairedPage,kind) :
       await keyboardRun(repairedPage,kind,task,hints,true);
     attempted=await call(repairedPage.page,kind,'check',isGeneric?{before:baseline.probes,after:repaired.probes}:null,grounds);
-    const newIssues=auditChanges(baseline.audit,repaired.audit);
+    newIssues=auditChanges(baseline.audit,repaired.audit);
     const confirmed=new Set(grounded.map(id));
     const verifiedPairs=uniquePairs((attempted.verifiedPairs??[]).filter(row=>confirmed.has(id(row))&&
       (!nameOnly||row.check==='field-name')).map(pair));
@@ -305,31 +331,50 @@ async function attemptRepair(lease,{kind,rows,hints},provider){
     const passed=isGeneric ? attempted.verified===true : nameOnly ? !attempted.newIssues?.length :
       attempted.verified===true&&taskRecovered;
     if(newIssues.length||!passed||!verifiedPairs.length){
+      verificationReason=newIssues.length?'REPAIR_INTRODUCED_FINDINGS':attempted.reason??(!passed?'REPAIR_PROOF_INCOMPLETE':'REPAIR_PAIR_NOT_VERIFIED');
       stage='rollback';
-      const final=await call(repairedPage.page,kind,'rollback',null,grounds);
-      const finalAudit=await call(repairedPage.page,kind,'scan');
-      return empty('not-verified',{...details(),newIssues,final,finalAudit,
-        reason:newIssues.length?'REPAIR_INTRODUCED_FINDINGS':attempted.reason??(!passed?'REPAIR_PROOF_INCOMPLETE':'REPAIR_PAIR_NOT_VERIFIED')});
+      await rollback();
+      return empty('not-verified',{...details(),reason:verificationReason});
     }
-    return {...details(),newIssues,status:'verified',reason:'REPAIR_VERIFIED',verified:true,
+    return {...details(),status:'verified',reason:'REPAIR_VERIFIED',verified:true,
       taskRecovered:isGeneric?'n/a':taskRecovered,verifiedPairs};
-  } catch(error) {
-    const code=/\b((?:MODEL|REPAIR|BOUNDED|GENERIC_REPAIR)_[A-Z0-9_]+)\b/.exec(error?.message)?.[1];
+  };
+  let result;
+  try { result=await execute(); }
+  catch(error) {
+    const code=errorCode(error);
     const rejected=stage==='prepare'&&(code==='REPAIR_PROPOSAL_DENIED'||code?.startsWith('GENERIC_REPAIR_'));
-    const final=applied&&stage!=='rollback' ? await call(repairedPage.page,kind,'rollback',null,grounds).catch(()=>undefined) : undefined;
+    if(applied&&stage!=='rollback') await rollback().catch(()=>{});
     const reason=code??(stage==='proposal'?'MODEL_ERROR':'REPAIR_BROWSER_ERROR');
-    return empty(rejected?'rejected':'unavailable',{...details(),error:reason,reason,final});
-  } finally { await Promise.all([baselinePage?.close(),repairedPage?.close()]); }
+    result=empty(rejected?'rejected':'unavailable',{...details(),error:reason,reason});
+  }
+  try { await repairedPage?.close(); }
+  catch {
+    if(applied&&!rollbackCompleted&&stage!=='rollback') await rollback().catch(()=>{});
+    const reason='REPAIR_CLEANUP_FAILED';
+    return empty('unavailable',{...details(),stage:'cleanup',reason,error:reason,priorReason:result.reason});
+  }
+  return result;
+}
+
+function verificationFeedback(attempt){
+  const reason=attempt.reason.replaceAll('-','_').toUpperCase();
+  // The rollback voids all credit for the attempt; only its exact grounded pairs remain.
+  return {reason:/^[A-Z][A-Z0-9_]{0,63}$/u.test(reason)?reason:'REPAIR_PROOF_INCOMPLETE',
+    remaining:attempt.grounded.slice(0,12).map(pair)};
 }
 
 export async function runRepair({browser,base,fixture,external=false,raw,recheck,agent,provider}){
-  if(agent?.status!=='ok') return empty('diagnostic-unavailable',{reason:'DIAGNOSTIC_UNAVAILABLE',pairStatuses:[],attempts:[],recoveredTaskCount:0});
+  const noAttempts={pairStatuses:[],attempts:[],providerResponses:[],recoveredTaskCount:0,firstVerified:0,retryVerified:0};
+  if(agent?.status!=='ok') return empty('diagnostic-unavailable',{...noAttempts,reason:'DIAGNOSTIC_UNAVAILABLE'});
   const confirmed=uniquePairs((agent.confirmed??[]).map(pair));
-  if(!confirmed.length) return empty('not-applicable',{reason:'NO_CONFIRMED_FINDINGS',pairStatuses:[],attempts:[],recoveredTaskCount:0});
+  if(!confirmed.length) return empty('not-applicable',{...noAttempts,reason:'NO_CONFIRMED_FINDINGS'});
   const observations=[...(raw?.observations??[]),...(recheck?.observations??[])];
   const independent=uniquePairs([...(recheck?.findings??[]),...(raw?.findings??[])]);
   const byId=new Map(independent.map(row=>[id(row),row]));
   const pairStatuses=new Map(), groups=new Map(), attempts=[];
+  const results=[];
+  let retryUsed=false,stopDispatch=false;
   const lease={browser,base,fixture,external};
   function status(row,state,reason,extra){ pairStatuses.set(id(row),{...pair(row),status:state,reason,...extra}); }
   function add(kind,row){
@@ -345,9 +390,24 @@ export async function runRepair({browser,base,fixture,external=false,raw,recheck
     else status(row,'unsupported','NO_ELIGIBLE_REPAIR_MAPPING');
   }
   const run=async(kind,rows)=>{
+    if(stopDispatch){
+      for(const row of rows)status(row,'unavailable','REPAIR_PRIOR_CLEANUP_FAILED',{taskRecovered:false});
+      return;
+    }
     const findings=kind==='generic'?rows:independent.filter(row=>row.target===rows[0].target&&checks[kind].has(row.check));
-    const attempt=await attemptRepair(lease,{kind,rows,hints:{findings,observations}},provider);
-    const index=attempts.push(attempt)-1;
+    const prepared=await prepareAttempt(lease,{kind,rows,hints:{findings,observations}});
+    const group=results.length;
+    const record=(attempt,attemptNumber)=>attempts.push({group,attemptNumber,providerResponses:[],...attempt})-1;
+    let attempt=prepared.request?await verifyAttempt(lease,prepared,provider):prepared;
+    let index=record(attempt,1);
+    // This gate is page-wide, and reached only after rollback, its rescan, and context close.
+    if(!retryUsed&&attempt.status==='not-verified'&&attempt.rollbackCompleted){
+      retryUsed=true;
+      attempt=await verifyAttempt(lease,prepared,provider,verificationFeedback(attempt));
+      index=record(attempt,2);
+    }
+    results.push(attempt);
+    if(attempt.reason==='REPAIR_CLEANUP_FAILED')stopDispatch=true;
     for(const row of rows){
       const verified=attempt.verifiedPairs.some(result=>id(result)===id(row));
       const unsupported=attempt.gap&&row.check!=='field-name';
@@ -357,14 +417,16 @@ export async function runRepair({browser,base,fixture,external=false,raw,recheck
     }
   };
   for(const {kind,rows} of groups.values()) await run(kind,rows);
-  const verifiedPairs=uniquePairs(attempts.flatMap(attempt=>attempt.verifiedPairs));
-  const recoveredTaskCount=new Set(attempts.filter(attempt=>attempt.taskRecovered===true).map(attempt=>attempt.taskKey)).size;
-  const summary=attempts.find(attempt=>attempt.status==='unavailable')??attempts.find(attempt=>attempt.verified)??attempts[0];
+  const verifiedPairs=uniquePairs(results.flatMap(attempt=>attempt.verifiedPairs));
+  const countVerified=attemptNumber=>uniquePairs(attempts.filter(row=>row.attemptNumber===attemptNumber).flatMap(row=>row.verifiedPairs)).length;
+  const recoveredTaskCount=new Set(results.filter(attempt=>attempt.taskRecovered===true).map(attempt=>attempt.taskKey)).size;
+  const summary=results.find(attempt=>attempt.status==='unavailable')??results.find(attempt=>attempt.verified)??results[0];
   const pairs=confirmed.map(row=>pairStatuses.get(id(row)));
   const state=summary?.status==='unavailable'?'unavailable':verifiedPairs.length&&pairs.some(row=>row.status!=='verified')?'partially-verified':
     summary?.status??'unsupported';
   const reason=state==='partially-verified'?'REPAIR_PARTIAL':summary?.reason??(pairs.length===1?pairs[0].reason:'NO_ELIGIBLE_REPAIR_MAPPING');
   return {...summary,status:state,reason,attempts,pairStatuses:pairs,verifiedPairs,
+    providerResponses:attempts.flatMap(attempt=>attempt.providerResponses),firstVerified:countVerified(1),retryVerified:countVerified(2),
     grounded:uniquePairs(attempts.flatMap(attempt=>attempt.grounded)),eligible:attempts.some(attempt=>attempt.eligible),
     verified:verifiedPairs.length>0,taskRecovered:recoveredTaskCount>0?true:verifiedPairs.length&&attempts.some(attempt=>attempt.verified&&attempt.taskRecovered==='n/a')?'n/a':false,recoveredTaskCount};
 }

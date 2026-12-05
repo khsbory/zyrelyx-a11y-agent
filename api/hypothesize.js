@@ -21,14 +21,14 @@ function readEvidence(req) {
 const appError = code => typeof code === 'string' && /^MODEL_[A-Z_]+$/.test(code);
 const publicOutput = (mode, {hypotheses, steps}) => ({ mode, hypotheses, steps, verified: false });
 
-async function replay({raw, rubric, readReplay}) {
+async function replay({raw, rubric, readReplay, maxAttempts}) {
   try {
     const text = await readReplay();
     if (typeof text !== 'string' || Buffer.byteLength(text) > 1_000_000) return null;
     const archive = JSON.parse(text);
     if (archive?.version !== 1 || !Array.isArray(archive.records) || archive.records.length > 200) return null;
     let record;
-    const result = await runAgent({raw, rubric, reprobe: async () => [], provider: async ({evidence}) => {
+    const result = await runAgent({raw, rubric, maxAttempts, reprobe: async () => [], provider: async ({evidence}) => {
       const digest = createHash('sha256').update(JSON.stringify([evidence, rubric])).digest('hex');
       const matches = archive.records.filter(row => row?.requestSha256 === digest);
       if (matches.length !== 1) throw new Error('MODEL_REPLAY_MISS');
@@ -51,6 +51,9 @@ export function makeHandler({env = process.env, fetcher = globalThis.fetch, now 
       res.setHeader('Allow', 'POST');
       return res.status(405).json({ code: 'METHOD_NOT_ALLOWED' });
     }
+    const guided = req.headers?.['x-fixproof-guided'];
+    if (guided !== undefined && guided !== '1') return res.status(400).json({ code: 'INVALID_GUIDED_HEADER' });
+    const maxAttempts = guided === '1' ? 1 : undefined;
     let raw;
     try { raw = readEvidence(req); }
     catch { return res.status(400).json({ code: 'BOUNDED_EVIDENCE_REQUIRED' }); }
@@ -60,7 +63,7 @@ export function makeHandler({env = process.env, fetcher = globalThis.fetch, now 
     try { rubric = await readRubric(); }
     catch { return res.status(503).json({ code: 'MODEL_RUBRIC_UNAVAILABLE' }); }
     const unavailable = async code => {
-      const recorded = await replay({raw, rubric, readReplay});
+      const recorded = await replay({raw, rubric, readReplay, maxAttempts});
       if (recorded) return res.status(200).json(recorded);
       return res.status(code === 'MODEL_BUDGET_EXHAUSTED' ? 429 : 503).json({ code });
     };
@@ -76,7 +79,7 @@ export function makeHandler({env = process.env, fetcher = globalThis.fetch, now 
     }
     // There is no trusted browser on the server, so never confirm a finding or repair.
     let output;
-    try { output = await runAgent({ raw, rubric, provider, reprobe: async () => [] }); }
+    try { output = await runAgent({ raw, rubric, provider, maxAttempts, reprobe: async () => [] }); }
     catch { return res.status(400).json({ code: 'EVIDENCE_REJECTED_OR_UNAVAILABLE' }); }
     if (output.status !== 'ok') {
       const lastError = output.errors.at(-1);

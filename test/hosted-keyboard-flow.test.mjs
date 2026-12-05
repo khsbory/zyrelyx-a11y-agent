@@ -10,12 +10,13 @@ const hypothesis = (check,target) => ({check,target,severity:2,evidenceId:'S1',q
 const hostedHeaders=Object.fromEntries(JSON.parse(await readFile(new URL('../vercel.json',import.meta.url),'utf8'))
   .headers.find(row=>row.source==='/(.*)').headers.map(({key,value})=>[key.toLowerCase(),value]));
 
-async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHESES_ONLY',onHypothesize,quotaAt}={}) {
+async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHESES_ONLY',onHypothesize,quotaAt,repairPlans=[],failRestore=false}={}) {
   const server=await serve();
   const browser=await chromium.launch().catch(async error=>{await server.close(); throw error;});
   t.after(async()=>{await browser.close(); await server.close();});
   const page=await browser.newPage();
   const calls=[];
+  let formLoads=0;
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.origin!==new URL(server.url).origin)return route.abort();
@@ -26,11 +27,12 @@ async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHES
     }
     if(!url.pathname.startsWith('/api/')) {
       if(route.request().resourceType()!=='document')return route.continue();
+      if(url.pathname==='/fixtures/form.html' && ++formLoads===3 && failRestore)return route.abort();
       const response=await route.fetch({maxRedirects:0});
       return route.fulfill({response,headers:{...response.headers(),...hostedHeaders}});
     }
     assert.equal(route.request().method(),'POST');
-    calls.push({path:url.pathname,body:route.request().postDataJSON()});
+    calls.push({path:url.pathname,body:route.request().postDataJSON(),guided:route.request().headers()['x-fixproof-guided']});
     if(url.pathname==='/api/hypothesize') {
       if(quotaAt==='hypotheses')return route.fulfill({status:429,json:{code:'MODEL_BUDGET_EXHAUSTED'}});
       await onHypothesize?.(page);
@@ -43,9 +45,13 @@ async function setup(t, {hypotheses=[],invalidProposal=false,mode='LIVE_HYPOTHES
     const {kind,task,evidence}=input;
     const op=(op,target,related=null,value=null)=>({op,target,related,value});
     const label=evidence.nodes.find(n=>n.purposes.includes('label'))?.selector;
-    const operations=invalidProposal?[op('dialogize','#unlisted','#unlisted','#unlisted')]:kind==='form'?
+    let operations=invalidProposal?[op('dialogize','#unlisted','#unlisted','#unlisted')]:kind==='form'?
       [op('linkLabel',task.field,label),op('markInvalidAndDescribe',task.field,task.error),op('focusFirstInvalidOnSubmit',task.form)]:
       [op('dialogize',task.container,task.opener,task.title)];
+    const plan=repairPlans[calls.filter(call=>call.path==='/api/repair').length-1];
+    if(plan==='error')return route.fulfill({status:503,json:{code:'MODEL_SCHEMA',budget:[{globalBefore:2,globalAfter:3,ipBefore:2,ipAfter:3}]}});
+    if(plan==='no-focus')operations=operations.filter(operation=>operation.op!=='focusFirstInvalidOnSubmit');
+    if(plan==='dialog-name-only')operations=[op('setAccessibleName',task.container,task.title)];
     return route.fulfill({json:{mode:'LIVE_REPAIR_PROPOSAL',proposal:{operations},budget:[{globalBefore:1,globalAfter:2,ipBefore:1,ipAfter:2}],verified:true,taskRecovered:true}});
   });
   await page.goto(server.url);
@@ -226,22 +232,181 @@ test('Apply refuses a replacement of the reviewed DOM target',async t=>{
   assert.equal((await result(flow.page)).taskRecovered,false);
 });
 
-test('a failed repaired keyboard attempt rolls back and returns focus to reset',async t=>{
-  const flow=await setup(t,{hypotheses:[hypothesis('field-name','#email')]});
-  const {page,frame,press,status}=flow;
+async function submitBrokenRepair(flow) {
+  const {page,press,status}=flow;
   await startForm(flow);
   await status(/Review the repair diff/);
+  const firstDiff=await page.locator('#repair-diff').textContent();
   await press('Apply proposed repair');
   await press('Start repaired keyboard check');
-  await page.keyboard.insertText('test@example.invalid');
+  await page.keyboard.insertText('not-an-address');
   await page.keyboard.press('Tab');
   await page.keyboard.press('Enter');
-  await status(/repair was discarded/);
+  return firstDiff;
+}
+
+async function failFirstFormAttempt(flow,{beforeRetryBaseline}={}) {
+  const {page,frame,status,calls}=flow;
+  const firstDiff=await submitBrokenRepair(flow);
+  await status(/original fixture.*restored/i);
   await frame.locator('#email').waitFor();
   assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal(await frame.locator('#email-error').isHidden(),true);
+  const retry=page.getByRole('button',{name:'Retry repair once',exact:true});
+  assert.equal(await retry.evaluate(el=>document.activeElement===el),true);
+  assert.equal(calls.length,2,'no automatic retry after verification failure');
   const rejected=await result(page);
   assert.equal(rejected.mode,'LIVE_REPAIR_NOT_VERIFIED');
   assert.equal(rejected.verified,false);
   assert.equal(rejected.taskRecovered,false);
+  const [attempt]=rejected.attempts;
+  assert.equal(attempt.diff,firstDiff);
+  assert.equal(attempt.proposal.operations.length,2);
+  assert.equal(attempt.rollback,'restored');
+  assert.deepEqual(attempt.failure,{reason:'FORM_FOCUS_NOT_RESTORED',remaining:[{check:'invalid-state',target:'#email'}]},JSON.stringify(rejected.confirmedFindings));
+  const audit=page.getByRole('region',{name:'Repair attempt history'});
+  assert.equal(await audit.getByRole('heading',{name:'Attempt 1',exact:true}).isVisible(),true);
+  assert.match(await audit.textContent(),/FORM_FOCUS_NOT_RESTORED/);
+  await page.keyboard.press('Enter');
+  await status(/Retry baseline/i);
+  assert.equal(await retry.count(),0);
+  assert.equal(calls.length,2,'retry must first reproduce the baseline on the fresh fixture');
+  assert.equal(await frame.locator('#email').evaluate(el=>el.ownerDocument.activeElement===el && el.value===''),true);
+  await beforeRetryBaseline?.(frame);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  return firstDiff;
+}
+
+const retryHypotheses=[hypothesis('field-name','#email'),hypothesis('invalid-state','#email'),hypothesis('invalid-state','#send')];
+
+test('hosted keyboard retry reviews a second proposal and verifies only after explicit Apply and trusted correction',async t=>{
+  const flow=await setup(t,{hypotheses:retryHypotheses,repairPlans:['no-focus']});
+  const {page,frame,press,status,calls}=flow;
+  const firstDiff=await failFirstFormAttempt(flow);
+  await status(/Review the repair diff/);
+  assert.deepEqual(calls.map(({path,guided})=>[path,guided]),[['/api/hypothesize','1'],['/api/repair',undefined],['/api/repair',undefined]]);
+  const {feedback,...base}=calls[2].body;
+  assert.deepEqual(base,calls[1].body,'the exact original task and admitted evidence are required');
+  assert.deepEqual(feedback,{reason:'FORM_FOCUS_NOT_RESTORED',remaining:[{check:'invalid-state',target:'#email'}]});
+  assert.doesNotMatch(JSON.stringify(calls[2].body),/not-an-address/);
+  assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal(await page.locator('#repair-diff-heading').evaluate(el=>document.activeElement===el),true);
+  const secondDiff=await page.locator('#repair-diff').textContent();
+  assert.notEqual(firstDiff,secondDiff);
+  assert.match(secondDiff,/focusFirstInvalidOnSubmit/);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.locator('#apply-proposal').evaluate(el=>document.activeElement===el),true);
+  await page.keyboard.press('Enter');
+  await press('Start repaired keyboard check');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/correct the address/i);
+  assert.equal((await result(page)).verified,false);
+  await page.keyboard.insertText('test@example.invalid');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/Verified.*task recovered/i);
+  const finished=await result(page);
+  assert.equal(finished.verified,true);
+  assert.equal(finished.attempts.length,2);
+  assert.equal(finished.attempts[0].diff,firstDiff);
+  assert.equal(finished.attempts[1].diff,secondDiff);
+  assert.equal(finished.attempts[1].verified,true);
+  assert.equal(calls.length,3);
+});
+
+test('hosted keyboard retry rolls back a second failed verification without offering a third attempt',async t=>{
+  const flow=await setup(t,{hypotheses:retryHypotheses,repairPlans:['no-focus','no-focus']});
+  const {page,frame,press,status,calls}=flow;
+  await failFirstFormAttempt(flow);
+  await status(/Review the repair diff/);
+  await press('Apply proposed repair');
+  await press('Start repaired keyboard check');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await status(/original fixture.*restored.*no further retry/i);
+  assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'Retry repair once'}).count(),0);
   assert.equal(await page.locator('#reset-live').evaluate(el=>document.activeElement===el),true);
+  const rejected=await result(page);
+  assert.equal(rejected.verified,false);
+  assert.deepEqual(rejected.attempts.map(attempt=>attempt.rollback),['restored','restored']);
+  assert.equal(calls.length,3);
+});
+
+test('hosted keyboard retry consumes the only retry on API failure and keeps the first audit',async t=>{
+  const flow=await setup(t,{hypotheses:retryHypotheses,repairPlans:['no-focus','error']});
+  const {page,frame,status,calls}=flow;
+  await failFirstFormAttempt(flow);
+  await status(/proposal unavailable.*no edit/i);
+  assert.equal(await frame.getByRole('textbox',{name:'Email address'}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'Retry repair once'}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'Apply proposed repair'}).count(),0);
+  assert.equal(await page.locator('#reset-live').evaluate(el=>document.activeElement===el),true);
+  const rejected=await result(page);
+  assert.equal(rejected.verified,false);
+  assert.equal(rejected.attempts.length,2);
+  assert.equal(rejected.attempts[0].rollback,'restored');
+  assert.equal(rejected.attempts[1].failure.reason,'MODEL_SCHEMA');
+  assert.deepEqual(rejected.attempts[1].budget,[{globalBefore:2,globalAfter:3,ipBefore:2,ipAfter:3}]);
+  assert.equal(calls.length,3);
+});
+
+test('hosted retry stops before dispatch when fresh evidence no longer matches exactly',async t=>{
+  const flow=await setup(t,{hypotheses:retryHypotheses,repairPlans:['no-focus']});
+  await failFirstFormAttempt(flow,{beforeRetryBaseline:frame=>frame.locator('#send').evaluate(el=>{el.textContent='Send again';})});
+  await flow.status(/retry evidence or target changed.*no repair was requested/i);
+  assert.equal(await flow.page.getByRole('button',{name:'Retry repair once'}).count(),0);
+  assert.equal(await flow.page.getByRole('button',{name:'Apply proposed repair'}).count(),0);
+  assert.equal((await result(flow.page)).attempts[1].failure.reason,'RETRY_EVIDENCE_CHANGED');
+  assert.equal(flow.calls.length,2);
+});
+
+test('hosted failed verification does not offer retry if restoration cannot be confirmed',async t=>{
+  const flow=await setup(t,{hypotheses:retryHypotheses,repairPlans:['no-focus'],failRestore:true});
+  await submitBrokenRepair(flow);
+  await flow.status(/rollback could not be confirmed.*no retry/i);
+  assert.equal(await flow.page.getByRole('button',{name:'Retry repair once'}).count(),0);
+  assert.equal((await result(flow.page)).attempts[0].rollback,'not confirmed');
+  assert.equal(flow.calls.length,2);
+});
+
+test('hosted dialog retry reopens the original baseline and preserves the full keyboard verification sequence',async t=>{
+  const {page,frame,press,status,calls}=await setup(t,{hypotheses:[hypothesis('dialog-name','#preferences')],repairPlans:['dialog-name-only']});
+  await status('Fixture ready.');
+  await page.getByLabel('Synthetic fixture').selectOption('modal');
+  await press('Load fixture');
+  await status('Fixture ready.');
+  await press('Start live keyboard repair');
+  await press('Start baseline keyboard check');
+  await page.keyboard.press('Enter');
+  await status(/Review the repair diff for attempt 1/);
+  await press('Apply proposed repair');
+  await press('Start repaired keyboard check');
+  await page.keyboard.press('Escape');
+  await status(/original fixture.*restored/i);
+  assert.equal(await frame.locator('#preferences').isHidden(),true);
+  assert.equal(await frame.locator('#preferences').getAttribute('aria-labelledby'),null);
+  assert.equal((await result(page)).attempts[0].failure.reason,'DIALOG_FOCUS_SEQUENCE_FAILED');
+  await page.keyboard.press('Enter'); // Retry repair once has focus.
+  await status(/Retry baseline/i);
+  await page.keyboard.press('Enter'); // Open the original fixture's dialog.
+  await status(/Review the repair diff for attempt 2/);
+  assert.equal(await frame.getByRole('dialog',{name:'Preferences'}).count(),0);
+  await press('Apply proposed repair');
+  await press('Start repaired keyboard check');
+  await page.keyboard.press('Escape');
+  await status(/press Enter to open/i);
+  await page.keyboard.press('Enter');
+  await status(/Shift\+Tab/i);
+  await page.keyboard.press('Shift+Tab');
+  await status(/forward wrap/i);
+  await page.keyboard.press('Tab');
+  await status(/now close/i);
+  await page.keyboard.press('Escape');
+  await status(/Verified.*task recovered/i);
+  assert.deepEqual((await result(page)).attempts.map(row=>row.verified),[false,true]);
+  assert.equal(await frame.locator('#open-dialog').evaluate(el=>el.ownerDocument.activeElement===el),true);
+  assert.equal(calls.length,3);
 });

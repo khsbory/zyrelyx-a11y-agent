@@ -200,6 +200,213 @@ test('after repeated malformed diagnosis an incomplete form still repairs its gr
   assert.equal(cappedPage.agent.diagnosticMode,undefined);
 });
 
+test('the evaluator retries incomplete verification on a fresh fixture and retains both receipts',async t=>{
+  const {runEvaluation}=await import('../scripts/eval.mjs');
+  const scratch=await workspace(t),fixtures=resolve(scratch,'fixtures');
+  await mkdir(fixtures);
+  await Promise.all(['form.html','fixture.js'].map(name=>cp(`fixtures/${name}`,resolve(fixtures,name))));
+  const finding={check:'field-name',target:'#email'},manifest=resolve(scratch,'manifest.json');
+  await writeFile(manifest,JSON.stringify({version:2,pages:{form:{fixture:'form.html',defects:[finding]}}}));
+  const env={LOCALAPPDATA:scratch,FIXPROOF_TRUSTED_SYNTHETIC_EXTERNAL:'1',FIXPROOF_MODEL_API_KEY:'not-real',
+    FIXPROOF_MODEL_ID:'offline-retry',FIXPROOF_DAILY_CALL_LIMIT:'3',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
+  const requests=[];
+  const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
+    '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
+    assert.equal(url,'https://provider.invalid/v1/chat/completions');
+    const {messages,response_format}=JSON.parse(options.body);
+    const name=response_format.json_schema.name,payload=JSON.parse(messages[1].content);
+    let answer;
+    if(name==='fixproof_repair'){
+      requests.push(payload);
+      const {task:{field,error,form},evidence:{nodes}}=payload;
+      const mark={op:'markInvalidAndDescribe',target:field,related:error,value:null};
+      answer={operations:requests.length===1?[mark]:[mark,
+        {op:'linkLabel',target:field,related:nodes.find(node=>node.purposes.includes('label')).selector,value:null},
+        {op:'focusFirstInvalidOnSubmit',target:form,related:null,value:null}]};
+    }else{
+      assert.equal(name,'fixproof_hypotheses');
+      answer={steps:[],hypotheses:[{...finding,severity:2,quote:'"name":""',
+        evidenceId:payload.evidence.find(row=>row.target===finding.target&&row.vector).id}]};
+    }
+    return new Response(JSON.stringify({model:'offline-retry',choices:[{message:{content:JSON.stringify(answer)}}]}));
+  }});
+  const [,page,complete]=(await readFile(result.path,'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(requests.length,2,JSON.stringify(page.repair?.attempts));
+  const [first,second]=page.repair.attempts;
+  assert.equal(Object.hasOwn(requests[0],'feedback'),false);
+  const {feedback,...retryRequest}=requests[1];
+  assert.deepEqual(retryRequest,requests[0]);
+  assert.deepEqual(feedback,{reason:first.reason,remaining:[finding]});
+  assert.equal(first.status,'not-verified');
+  assert.deepEqual(first.verifiedPairs,[]);
+  assert.ok(first.final.findings.some(row=>row.check===finding.check&&row.target===finding.target));
+  assert.ok(Array.isArray(first.finalAudit));
+  assert.equal(first.rollbackCompleted,true);
+  assert.equal(first.proposal.operations.length,1);
+  assert.match(first.diff,/markInvalidAndDescribe/);
+  assert.deepEqual(second.baseline,first.baseline);
+  assert.equal(second.status,'verified');
+  assert.equal(second.proposal.operations.length,3);
+  assert.equal(Object.hasOwn(second,'final'),false);
+  assert.deepEqual(page.repair.verifiedPairs,[finding]);
+  assert.equal(page.repair.pairStatuses[0].attempt,1);
+  assert.equal(complete.repairTotals.expected,1);
+  assert.equal(complete.repairTotals.recorded,1);
+  assert.equal(complete.repairTotals.verified,1);
+  assert.deepEqual([complete.repairRollup.firstVerified,complete.repairRollup.retryVerified],[0,1]);
+  assert.deepEqual([page.repair.firstVerified,page.repair.retryVerified],[0,1]);
+  assert.equal(page.repair.providerResponses.length,2);
+  assert.deepEqual(first.providerResponses,[page.repair.providerResponses[0]]);
+  assert.deepEqual(second.providerResponses,[page.repair.providerResponses[1]]);
+  const ledger=resolve(scratch,'hermes','cache','scratch','fixproof-model-budget');
+  const [day]=await readdir(ledger);
+  assert.equal((await readdir(resolve(ledger,day))).length,3);
+  assert.equal(result.ok,true);
+});
+
+test('failed retry rolls back and the next group gets no second repair attempt',async t=>{
+  const {runEvaluation}=await import('../scripts/eval.mjs');
+  const scratch=await workspace(t),fixtures=resolve(scratch,'fixtures');
+  await mkdir(fixtures);
+  await writeFile(resolve(fixtures,'grouped.html'),`<!doctype html><html lang="en"><title>Groups</title><main>
+    <button id="first" aria-controls="first-panel" onclick="this.nextElementSibling.hidden=false">First panel</button><p id="first-panel" hidden>First content</p>
+    <button id="second" aria-controls="second-panel" onclick="this.nextElementSibling.hidden=false">Second panel</button><p id="second-panel" hidden>Second content</p>
+    </main><script>
+    // The panel transition is real, but the fixture prevents retention of expanded=true.
+    for(const button of document.querySelectorAll('button')){
+      const set=button.setAttribute.bind(button);
+      button.setAttribute=(key,value)=>{if(key!=='aria-expanded'||value!=='true') set(key,value);};
+    }
+    </script></html>`);
+  const findings=['#first','#second'].map(target=>({check:'expanded-state',target}));
+  const manifest=resolve(scratch,'manifest.json');
+  await writeFile(manifest,JSON.stringify({version:2,pages:{groups:{fixture:'grouped.html',defects:findings}}}));
+  const env={LOCALAPPDATA:scratch,FIXPROOF_TRUSTED_SYNTHETIC_EXTERNAL:'1',FIXPROOF_MODEL_API_KEY:'not-real',
+    FIXPROOF_MODEL_ID:'offline-retry-budget',FIXPROOF_DAILY_CALL_LIMIT:'8',FIXPROOF_MODEL_BASE_URL:'https://provider.invalid/v1/'};
+  const requests=[];
+  const result=await runEvaluation(['--fixtures',fixtures,'--manifest',manifest,'--out',resolve(scratch,'result.jsonl'),
+    '--agent','live','--repair','live'],{env,onLine:()=>{},fetcher:async(url,options)=>{
+    assert.equal(url,'https://provider.invalid/v1/chat/completions');
+    const {messages,response_format}=JSON.parse(options.body);
+    const name=response_format.json_schema.name,payload=JSON.parse(messages[1].content);
+    let answer;
+    if(name==='fixproof_repair'){
+      const [{target}]=payload.evidence.findings;
+      requests.push([target,payload.feedback??null]);
+      answer={operations:[{op:'setExpanded',target,related:`${target}-panel`,value:null}]};
+    }else{
+      assert.equal(name,'fixproof_hypotheses');
+      answer={steps:[],hypotheses:findings.map(finding=>({...finding,severity:2,quote:'"expanded":null',
+        evidenceId:payload.evidence.find(row=>row.target===finding.target&&row.vector).id}))};
+    }
+    return new Response(JSON.stringify({model:`offline-${requests.length}`,choices:[{message:{content:JSON.stringify(answer)}}]}));
+  }});
+  const [,page,complete]=(await readFile(result.path,'utf8')).trim().split('\n').map(JSON.parse);
+  const {attempts,pairStatuses,providerResponses}=page.repair;
+  assert.deepEqual(requests,[['#first',null],['#first',{
+    reason:'EXPANDED_STATE_DID_NOT_MIRROR_PANEL_TRANSITION',remaining:[findings[0]]}],['#second',null]]);
+  assert.deepEqual(attempts.map(({group,attemptNumber,status,rollbackCompleted})=>[group,attemptNumber,status,rollbackCompleted]),
+    [[0,1,'not-verified',true],[0,2,'not-verified',true],[1,1,'not-verified',true]]);
+  assert.ok(attempts.every(row=>row.final&&row.finalAudit&&row.diff&&row.proposal.operations.length===1));
+  assert.deepEqual(pairStatuses.map(row=>[row.target,row.attempt,row.status]),[['#first',1,'not-verified'],['#second',2,'not-verified']]);
+  assert.deepEqual(providerResponses.map(row=>row.model),['offline-1','offline-2','offline-3']);
+  assert.equal(complete.repairTotals.expected,2);
+  assert.equal(complete.repairTotals.recorded,2);
+  assert.equal(complete.repairTotals.verified,0);
+  assert.deepEqual([complete.repairRollup.firstVerified,complete.repairRollup.retryVerified],[0,0]);
+});
+
+test('budget, schema, transport and pre-apply failures never open a retry',async t=>{
+  for(const [reason,answer] of [
+    ['MODEL_BUDGET_EXHAUSTED',()=>{throw new Error('MODEL_BUDGET_EXHAUSTED');}],
+    ['MODEL_SCHEMA',()=>({operations:null})],
+    ['MODEL_TRANSPORT',()=>{throw new Error('MODEL_TRANSPORT');}],
+    ['REPAIR_PROPOSAL_DENIED',()=>({operations:[{op:'linkLabel',target:'#station',related:'#invented',value:null}]})],
+  ]) await t.test(reason,async t=>{
+    let calls=0;
+    const repair=await nameOnlyRepair(t,'<span>Station code</span><input id="station" required>',async request=>{
+      calls++;
+      assert.equal(Object.hasOwn(request,'feedback'),false);
+      return answer();
+    });
+    assert.equal(repair.reason,reason);
+    assert.equal(calls,1);
+    assert.equal(repair.attempts.length,1);
+    assert.equal(repair.attempts[0].rollbackCompleted,false);
+    assert.deepEqual(repair.verifiedPairs,[]);
+  });
+});
+
+test('a failed rollback rescan or context cleanup cannot authorize retry',async t=>{
+  const scratch=await workspace(t),fixture='form.html';
+  const {outputFiles:[shim]}=await build({stdin:{contents:'export {computeAccessibleName, computeAccessibleDescription, getRole} from "dom-accessibility-api";',resolveDir:process.cwd()},bundle:true,write:false,format:'esm'});
+  await Promise.all([
+    ...[fixture,'fixture.js'].map(name=>cp(`fixtures/${name}`,resolve(scratch,name))),
+    ...['repair.js','collector.js'].map(name=>cp(`site/${name}`,resolve(scratch,name))),
+    writeFile(resolve(scratch,'dom-accessibility.js'),shim.contents),
+    cp(fileURLToPath(import.meta.resolve('axe-core/axe.min.js')),resolve(scratch,'axe.min.js')),
+  ]);
+  const server=await serve({dist:scratch,fixtures:scratch,documents:[fixture]});
+  t.after(()=>server.close());
+  const browser=await chromium.launch();
+  t.after(()=>browser.close());
+  for(const fault of ['rollback-rescan','close','baseline-close',null]) await t.test(fault??'fresh retry after cleanup',async()=>{
+    let opens=0,closes=0,calls=0;
+    const wrappedBrowser={newContext:async options=>{
+      const context=await browser.newContext(options);
+      const contextIndex=++opens,close=context.close.bind(context);
+      context.close=async()=>{
+        await close();
+        closes++;
+        if((fault==='baseline-close'&&contextIndex===1)||(fault==='close'&&contextIndex===2)) throw new Error('injected context close failure');
+      };
+      if(fault==='rollback-rescan'&&contextIndex===2){
+        const newPage=context.newPage.bind(context);
+        context.newPage=async()=>{
+          const page=await newPage(),evaluate=page.evaluate.bind(page);
+          let rolledBack=false;
+          page.evaluate=async (fn,args)=>{
+            if(rolledBack&&args?.action==='scan') throw new Error('injected rollback rescan failure');
+            const result=await evaluate(fn,args);
+            if(args?.action==='rollback') rolledBack=true;
+            return result;
+          };
+          return page;
+        };
+      }
+      return context;
+    }};
+    const finding={check:'field-name',target:'#email'};
+    const findings=fault==='close'||fault==='baseline-close'?[finding,{check:'field-name',target:'#other'}]:[finding];
+    const repair=await runRepair({browser:wrappedBrowser,base:server.url,fixture,external:true,
+      raw:{findings},agent:{status:'ok',confirmed:findings},provider:async request=>{
+        calls++;
+        if(request.feedback){
+          assert.equal(opens,2);
+          assert.equal(closes,2);
+        }
+        return {operations:[{op:'markInvalidAndDescribe',target:request.task.field,related:request.task.error,value:null}]};
+      }});
+    if(!fault){
+      assert.equal(calls,2);
+      assert.equal(opens,3);
+      assert.equal(closes,3);
+      assert.deepEqual(repair.attempts.map(row=>row.rollbackCompleted),[true,true]);
+      assert.strictEqual(repair.attempts[0].baseline,repair.attempts[1].baseline);
+    }else{
+      const baselineFailure=fault==='baseline-close';
+      assert.equal(repair.status,'unavailable');
+      assert.equal(repair.reason,fault==='rollback-rescan'?'REPAIR_BROWSER_ERROR':'REPAIR_CLEANUP_FAILED');
+      if(findings.length===2)assert.equal(repair.pairStatuses[1].reason,'REPAIR_PRIOR_CLEANUP_FAILED');
+      assert.equal(repair.attempts[0].rollbackCompleted,baselineFailure?undefined:fault==='close');
+      assert.equal(calls,baselineFailure?0:1);
+      assert.equal(opens,baselineFailure?1:2);
+      assert.equal(repair.attempts.length,1);
+    }
+    assert.deepEqual(repair.verifiedPairs,[]);
+  });
+});
+
 test('development live evaluator records only confirmed repaired pairs using the shared transport',async t => {
   const {runEvaluation} = await import('../scripts/eval.mjs');
   const scratch=await workspace(t);
