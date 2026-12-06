@@ -106,50 +106,85 @@ function validSamples(doc,field) {
   return {valid,invalid};
 }
 
-function labelingSource(doc,field) {
+const inlineText='span,strong,b,em,i,small,abbr';
+const passiveText=`label,p,div,${inlineText}`;
+const textBlockers=`${tabbable},[role],[aria-live],[contenteditable],label[for],output,[data-error]`;
+const errorHint=node=>matches(node,'[role="alert"], [aria-live], [data-error]') || /(?:^|[-_])(?:error|invalid)(?:$|[-_])/i.test(node.id);
+const meaningful=value=>value.length<=80 && tokens(value).length<=10 && /\p{L}/u.test(value) &&
+  !/^(required|optional|mandatory|not required|please select|select one|n\/a)$/i.test(value.replace(/^[^\p{L}]+|[^\p{L}]+$/gu,''));
+const fieldControls=`${tabbable},label,[role],[contenteditable]`;
+
+function visibleTextStyle(node,scope) {
+  for(let p=node;p && p!==scope;p=p.parentElement){
+    const css=cssOf(p);
+    if(p.hidden || css.display==='none' || css.opacity==='0' || css.contentVisibility==='hidden' ||
+        css.clip!=='auto' || css.clipPath!=='none' ||
+        ['hidden','collapse'].includes(scope && !shown(scope) && cssOf(scope).visibility==='hidden' ? p.style.visibility : css.visibility)) return false;
+  }
+  return !unavailable(node,scope);
+}
+
+function passiveCaption(node,scope) {
+  if(!html(node) || !matches(node,passiveText) || !meaningful(text(node))) return false;
+  const tree=[node,...node.querySelectorAll('*')];
+  return tree.length<=12 && tree.every(n=>html(n) && matches(n,passiveText) && !matches(n,textBlockers) &&
+    !errorHint(n) && visibleTextStyle(n,scope));
+}
+
+function visualGap(doc,source,field) {
+  const range=doc.createRange();
+  range.selectNodeContents(source);
+  const target=field.getBoundingClientRect(),box=source.getBoundingClientRect();
+  if(box.width<=2 || box.height<=2) return Infinity;
+  let gap=Infinity;
+  for(const rect of range.getClientRects()){
+    if(rect.width<=2 || rect.height<=2) continue;
+    const x=Math.max(0,target.left-rect.right,rect.left-target.right), y=Math.max(0,target.top-rect.bottom,rect.top-target.bottom);
+    if(x<=48 && y<=32) gap=Math.min(gap,Math.hypot(x,y));
+  }
+  return gap;
+}
+
+function labelingSource(doc,field,error) {
   const choices=[...tokens(field.getAttribute('aria-labelledby')).map(id=>doc.getElementById(id)),...(field.labels??[])];
   const explicit=choices.filter(node=>node && shown(node) && text(node));
   if (explicit.length) return {label:explicit[0]};
-  // Infer only an immediately preceding text element, not text scavenged from
-  // arbitrary ancestors. The one-level fallback supports a field in a wrapper.
-  const anchor=field.previousElementSibling ? field : field.parentElement;
-  const previous=anchor?.previousElementSibling;
-  const labelText=text(previous);
-  const inline='span,strong,b,em,i,small,abbr';
-  const textElements=`label,p,div,${inline}`;
-  const meaningful=value=>value.length<=80 && tokens(value).length<=10 && /\p{L}/u.test(value) &&
-    !/^(required|optional|mandatory|not required|please select|select one|n\/a)$/i.test(value.replace(/^[^\p{L}]+|[^\p{L}]+$/gu,''));
-  if (!html(previous) || !field.form.contains(previous) || !matches(previous,textElements) || !meaningful(labelText)) return null;
-  if (anchor!==field && [...anchor.querySelectorAll(`${tabbable},[role]`)].some(node=>node!==field)) return null;
-  for (let n=anchor.previousSibling, steps=0; n!==previous; n=n.previousSibling) {
-    if (++steps>8 || n.nodeType===3 && words(n.nodeValue)) return null;
-  }
-  if (matches(previous,'label[for]') && previous.control!==field) return null;
-  const descendants=previous.querySelectorAll('*');
-  if (descendants.length>8 || [...descendants].some(node=>!html(node)||!matches(node,inline))) return null;
-  if ([previous,...descendants].some(node=>{
-    const css=cssOf(node);
-    return !shown(node)||unavailable(node)||css.clip!=='auto'||css.clipPath!=='none'||
-      matches(node,'[hidden],[role],[aria-live],[contenteditable],'+tabbable);
-  })) return null;
+  if (name(field)) return null;
+  // Inspect only nearby siblings of the field or a single-control wrapper.
+  // Bare text competing in that neighborhood cannot be safely referenced.
+  const candidates=new Set();
   const refs=['aria-labelledby','aria-describedby','aria-errormessage'];
-  const ids=new Set([previous,...descendants].map(node=>node.id).filter(Boolean));
-  if (ids.size && [...doc.querySelectorAll(refs.map(attr=>`[${attr}]`).join(','))].some(node=>node!==field &&
-      refs.some(attr=>tokens(node.getAttribute(attr)).some(id=>ids.has(id))))) return null;
-
-  const competing=previous.previousElementSibling;
-  if (matches(competing,textElements) && !competing.querySelector(tabbable) && !matches(competing,'label[for]') &&
-      shown(competing) && meaningful(text(competing))) return null;
-
-  // Measure the text, not the (possibly full-width) wrapper box.
-  const range=doc.createRange();
-  range.selectNodeContents(previous);
-  const source=range.getBoundingClientRect(), target=field.getBoundingClientRect();
-  const gapX=Math.max(0,target.left-source.right,source.left-target.right);
-  const gapY=Math.max(0,target.top-source.bottom,source.top-target.bottom);
-  const box=previous.getBoundingClientRect();
-  return box.width>2 && box.height>2 && source.width>0 && source.height>0 && gapX<=48 && gapY<=32 ?
-    {label:previous,inferredLabelText:labelText} : null;
+  const owned=new Set([...doc.querySelectorAll(refs.map(attr=>`[${attr}]`).join(','))]
+    .flatMap(n=>refs.flatMap(a=>n===field && a==='aria-labelledby' ? [] : tokens(n.getAttribute(a)))));
+  for(let anchor=field,depth=0; anchor!==field.form && depth<4; anchor=anchor.parentElement,depth++){
+    if(anchor!==field && (matches(anchor,fieldControls) || [...anchor.querySelectorAll(fieldControls)].some(n=>n!==field))) break;
+    for(const direction of ['previousSibling','nextSibling']) {
+      const towardField=direction==='previousSibling'?'nextElementSibling':'previousElementSibling';
+      for(let n=anchor[direction],steps=0,elements=0;n && steps++<12 && elements<2;n=n[direction]){
+        if(n.nodeType===3 && words(n.nodeValue)) return null;
+        if(n.nodeType!==1) continue;
+        if(matches(n,fieldControls) && !matches(n,'label:not([for])') || n.querySelector(fieldControls)) break;
+        if(!shown(n)) continue;
+        elements++;
+        if(n===error || n.contains(error) || !passiveCaption(n) || [n,...n.querySelectorAll('[id]')].some(p=>owned.has(p.id))) continue;
+        const gap=visualGap(doc,n,field);
+        if(!Number.isFinite(gap)) {
+          if(candidates.has(n[towardField]) && Number.isFinite(visualGap(doc,n,n[towardField]))) return null;
+          continue;
+        }
+        // A named neighbor can still own the visible caption, even without an IDREF.
+        if([n.previousElementSibling,n.nextElementSibling].some(peer=>peer && !peer.contains(field) &&
+            [peer,...peer.querySelectorAll('input,textarea,select,[role]')].some(control=>{
+              if(!matches(control,'input:not([type="hidden" i]),textarea,select,[role]') || !shown(control)) return false;
+              const peerGap=visualGap(doc,n,control), peerName=name(control);
+              return Number.isFinite(peerGap) && (!peerName || peerGap+2<gap || peerName.toLowerCase()===text(n).toLowerCase());
+            }))) return null;
+        candidates.add(n);
+      }
+    }
+  }
+  const [label]=candidates;
+  return candidates.size===1 ? {label,inferredLabelText:text(label)} : null;
 }
 
 function errorSource(doc,field,form) {
@@ -157,18 +192,56 @@ function errorSource(doc,field,form) {
   const linked=lookup('aria-errormessage');
   if (linked.length===1) return linked[0];
   const adjacent=field.nextElementSibling ?? field.parentElement?.nextElementSibling;
-  const hint=node=>matches(node,'[role="alert"], [aria-live], [data-error]') || /(?:^|[-_])(?:error|invalid)(?:$|[-_])/i.test(node.id);
-  const described=lookup('aria-describedby').filter(node=>hint(node) || !shown(node) || node===adjacent);
+  const described=lookup('aria-describedby').filter(node=>errorHint(node) || !shown(node) || node===adjacent);
   if (described.length===1) return described[0];
   if (adjacent && form.contains(adjacent) && matches(adjacent,'p,span,div,small,output') && text(adjacent) &&
-      !adjacent.querySelector(tabbable) && (!shown(adjacent) || hint(adjacent) || (form.noValidate && !field.validity.valid))) return adjacent;
+      !adjacent.querySelector(tabbable) && (!shown(adjacent) || errorHint(adjacent) || (form.noValidate && !field.validity.valid))) return adjacent;
   return null;
+}
+
+function resolveFindingField(doc,hints,target) {
+  if (typeof target!=='string' || !target.length || target.length>MAX_VALUE) return null;
+  const exact=groundedNode(doc,target);
+  const contexts=(hints.findings??[]).filter(row=>row?.target===target && formChecks.has(row.check) &&
+    row.check!=='field-name' && row.observed?.field===target && row.observed.form && row.observed.action).map(row=>row.observed);
+  if (!contexts.length) return exact;
+  const resolved=new Set();
+  for (const {form,action} of contexts) {
+    const owner=groundedNode(doc,form), trigger=groundedNode(doc,action);
+    if (!matches(owner,'form') || !trigger || trigger.form!==owner) return null;
+    const observations=(hints.observations??[]).filter(row=>row?.target===action && activationActions.has(row.action) &&
+      row.evidence?.target===action && row.evidence.form?.target===form);
+    const snapshots=observations.map(row=>row.evidence.form.fields).filter(Array.isArray);
+    const evidence=snapshots.flatMap(fields=>fields.filter(field=>field.target===target).map(field=>({field,fields})));
+    if (!evidence.length) return null;
+    const required=node=>Boolean(node.required || /^true$/i.test(node.getAttribute('aria-required')??''));
+    for (const {field:observed,fields} of evidence) {
+      if (!observed.before?.visible || !observed.after?.visible ||
+          observed.before.role!==observed.after.role || observed.before.required!==observed.after.required) return null;
+      if (!observed.name) {
+        // An unnamed field may only keep an exact selector, never be relocated.
+        if (exact?.form!==owner || exact.getAttribute('name')!==observed.name ||
+            getRole(exact)!==observed.before.role || required(exact)!==observed.before.required) return null;
+        resolved.add(exact);
+        continue;
+      }
+      const peers=[...owner.elements].filter(n=>n.getAttribute('name')===observed.name);
+      if (peers.length!==1 || !textField(peers[0]) || getRole(peers[0])!==observed.before.role ||
+          required(peers[0])!==observed.before.required || fields.filter(n=>n.name===observed.name).length!==1) return null;
+      // Even a selector that still resolves may have been reassigned. Never
+      // substitute another field when the original target is already occupied.
+      try { if (doc.querySelectorAll(target).length!==0 && exact!==peers[0]) return null; }
+      catch { return null; }
+      resolved.add(peers[0]);
+    }
+  }
+  return resolved.size===1 ? [...resolved][0] : null;
 }
 
 function formRoute(doc,hints) {
   const confirmed=targets(hints,formChecks);
   if (confirmed.length>1) return miss('form-finding-target-ambiguous');
-  const selected=confirmed.length ? groundedNode(doc,confirmed[0]) : null;
+  const selected=confirmed.length ? resolveFindingField(doc,hints,confirmed[0]) : null;
   if (confirmed.length && (!selected || !textField(selected) || !selected.form)) return miss('form-finding-target-invalid');
   const routes=[];
   let reason='form-no-eligible-field';
@@ -182,13 +255,13 @@ function formRoute(doc,hints) {
       const error=html(source) && !source.contains(field) && !source.matches(tabbable) && !source.querySelector(tabbable) &&
         text(source).length<=MAX_VALUE && locallyRevealable(source) ? source : null;
       return {field,error,...validSamples(doc,field)};
-    }).filter(f=>f.invalid!==null || f.error);
+    }).filter(f=>f.invalid!==null || f.error || f.field===selected && hints.findings.some(row=>row.check==='field-name'));
     if (candidates.length>1) return miss('form-field-ambiguous');
     if (!candidates.length) continue;
     if (submits.length!==1) {reason=submits.length ? 'form-submit-ambiguous' : 'form-submit-missing'; continue;}
     const {field,error,valid,invalid}=candidates[0];
     if (!form.contains(field) || !form.contains(submits[0])) {reason='form-control-outside-form';continue;}
-    routes.push({form,field,submit:submits[0],error,...labelingSource(doc,field),valid,invalid});
+    routes.push({form,field,submit:submits[0],error,...labelingSource(doc,field,error),valid,invalid});
   }
   return routes.length===1 ? {route:routes[0]} : miss(routes.length ? 'form-field-ambiguous' : reason);
 }
@@ -225,14 +298,61 @@ function observedOpeners(doc,hints,target,explicit) {
         (dialog?.target ? dialog.target!==target : !explicit) || !opens(evidence.stateChanges) ||
         (Array.isArray(evidence.changes) ? !opens(evidence.changes) : !evidence.mutations?.length)) continue;
     if (typeof row.target!=='string' || !row.target.length || row.target.length>MAX_VALUE) continue;
-    const stops=openers.get(row.target) ?? new Set();
+    const opening=openers.get(row.target) ?? {stops:new Set(),modal:false};
+    opening.modal ||= dialog?.target===target;
     for (const selector of Array.isArray(dialog?.tabStops) ? dialog.tabStops.slice(0,MAX_NODES) : []) {
       const stop=groundedNode(doc,selector);
-      if (stop) stops.add(stop);
+      if (stop) opening.stops.add(stop);
     }
-    openers.set(row.target,stops);
+    openers.set(row.target,opening);
   }
   return openers;
+}
+
+function meaningfulDialogName(value) {
+  const topic=value.replace(/^(?:(?:click|tap|press)\s+(?:here\s+)?to\s+)?(?:open|show|view|launch|display|start)\b[\s:–-]*/i,'');
+  return meaningful(value) && meaningful(topic) && !/^(?:(?:the|a|this)\s+)?(?:dialog|modal|popup|window|panel|overlay|details|more(?: information)?|button|link|menu|here|it|(?:click|tap|press) here|continue|next|close|cancel|dismiss)[\s.!…]*$/i.test(topic);
+}
+
+function renderedDialogCaption(node,container) {
+  const doc=node.ownerDocument, box=container.getBoundingClientRect(), range=doc.createRange();
+  const walk=doc.createTreeWalker(node,doc.defaultView.NodeFilter.SHOW_TEXT);
+  let hasText=false;
+  for(let part; (part=walk.nextNode());){
+    if(!words(part.nodeValue)) continue;
+    hasText=true;
+    let left=Math.max(0,box.left), right=Math.min(doc.documentElement.clientWidth,box.right);
+    let top=Math.max(0,box.top), bottom=Math.min(doc.documentElement.clientHeight,box.bottom);
+    // Range rectangles describe text layout, not paint. Intersect the actual
+    // text bounds with clipping scrollports, including the caption itself.
+    for(let p=part.parentElement;p;p=p.parentElement){
+      const css=cssOf(p);
+      if(css.overflowX!=='visible' || css.overflowY!=='visible'){
+        const clip=p.getBoundingClientRect();
+        const sx=p.offsetWidth ? clip.width/p.offsetWidth : 1, sy=p.offsetHeight ? clip.height/p.offsetHeight : 1;
+        if(css.overflowX!=='visible'){
+          left=Math.max(left,clip.left+p.clientLeft*sx);
+          right=Math.min(right,clip.left+(p.clientLeft+p.clientWidth)*sx);
+        }
+        if(css.overflowY!=='visible'){
+          top=Math.max(top,clip.top+p.clientTop*sy);
+          bottom=Math.min(bottom,clip.top+(p.clientTop+p.clientHeight)*sy);
+        }
+      }
+      if(p===container && matches(container,':modal')) break;
+    }
+    if(right-left<=2 || bottom-top<=2) return false;
+    range.selectNodeContents(part);
+    const rects=[...range.getClientRects()].filter(rect=>rect.width>0 && rect.height>0);
+    if(!rects.length || rects.some(rect=>rect.left<left-1 || rect.right>right+1 || rect.top<top-1 || rect.bottom>bottom+1)) return false;
+  }
+  return hasText;
+}
+
+function dialogSourceAvailable(route) {
+  return route.title===route.opener ? name(route.opener)===route.expectedName :
+    shown(route.title) && visibleTextStyle(route.title,route.container) && text(route.title)===route.expectedName &&
+    (!route.passiveTitle || renderedDialogCaption(route.title,route.container));
 }
 
 function modalRoute(doc,hints) {
@@ -253,30 +373,55 @@ function modalRoute(doc,hints) {
       cssOf(container).position==='fixed' && !container.parentElement?.closest(dialogSelector) && !container.querySelector(dialogSelector);
     if (!explicit && !generic) continue;
     if (unavailable(container) || container.localName!=='dialog' && !locallyRevealable(container)) {reason='dialog-visibility-unsupported';continue;}
-    const title=[...tokens(container.getAttribute('aria-labelledby')).map(id=>doc.getElementById(id)),...container.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading" i]')]
-      .find(n=>n && n!==container && container.contains(n) && !unavailable(n,container) && !n.hidden && cssOf(n).display!=='none' &&
-        (!shown(container) || shown(n)) && text(n) && text(n).length<=MAX_VALUE);
-    if (!title) {reason='dialog-title-missing';continue;}
+    const native=container.localName==='dialog', open=shown(container);
+    if (native && open && !matches(container,':modal')) {reason='dialog-modal-not-established';continue;}
+    const inside=n=>n && n!==container && n.closest(dialogSelector)=== (explicit ? container : null) && container.contains(n) &&
+      !n.closest(tabbable) && visibleTextStyle(n,container) && (!shown(container) || shown(n));
+    let title=[...tokens(container.getAttribute('aria-labelledby')).map(id=>doc.getElementById(id)),...container.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading" i]')]
+      .find(n=>inside(n) && !n.querySelector(tabbable) && text(n) && text(n).length<=MAX_VALUE);
     const available=n=>html(n) && !container.contains(n) && !n.contains(container) && activator(n) && shown(n) && focusable(n);
-    let opener,observedStops;
+    let opener,observedStops,openerEstablished=false,modalEstablished=false;
     if (generic || Array.isArray(hints?.observations)) {
       const openers=observedOpeners(doc,hints,confirmed[0] ?? selectorFor(doc,container),explicit);
       if (openers.size>1) return miss('dialog-opener-ambiguous');
       const opening=openers.entries().next().value;
       if (!opening) {reason='dialog-opener-unobserved';continue;}
-      opener=groundedNode(doc,opening[0]); observedStops=opening[1];
+      opener=groundedNode(doc,opening[0]);
+      ({stops:observedStops,modal:modalEstablished}=opening[1]);
+      openerEstablished=true;
       if (!opener) {reason='dialog-opener-ineligible';continue;}
     } else {
       const openers=buttons.filter(n=>available(n) && (references(n,'aria-controls',container) || references(n,'commandfor',container) || (container.id && n.getAttribute('href')===`#${container.id}`)));
       if (openers.length>1) return miss('dialog-opener-ambiguous');
       const previous=container.previousElementSibling;
       opener=openers[0] ?? (containers.length===1 && previous && button(previous) ? previous : null);
+      const modalCommand=openers.length===1 && references(opener,'commandfor',container) && opener.getAttribute('command')==='show-modal';
+      openerEstablished=modalCommand || openers.length===1 && references(opener,'aria-controls',container) && opener.getAttribute('aria-haspopup')==='dialog';
+      modalEstablished=native ? matches(container,':modal') || modalCommand : matches(container,'[aria-modal="true" i],[role="alertdialog" i]');
     }
     if (!opener || !available(opener)) {reason=opener?'dialog-opener-ineligible':'dialog-opener-missing';continue;}
+    // Visibility alone can describe a nonmodal popup. Keep the established
+    // titled custom-dialog path, but require modal evidence for passive/opener
+    // inference and for every native dialog.
+    if ((native || !title) && !modalEstablished) {reason='dialog-modal-not-established';continue;}
+    let passiveTitle=false;
+    if (!title) {
+      const captions=[];
+      for (const node of container.querySelectorAll(passiveText)) {
+        if (inside(node) && !captions.some(parent=>parent.contains(node)) && passiveCaption(node,container) && meaningfulDialogName(text(node)) &&
+            (!shown(container) || renderedDialogCaption(node,container))) captions.push(node);
+        if (captions.length>1) break;
+      }
+      if (captions.length>1) {reason='dialog-title-ambiguous';continue;}
+      title=captions[0] ?? (openerEstablished && meaningfulDialogName(name(opener)) ? opener : null);
+      if (!title) {reason='dialog-title-missing';continue;}
+      passiveTitle=title!==opener;
+    }
+    const expectedName=title===opener ? name(opener) : text(title);
     const stops=modalStops(container,shown(container),observedStops);
     if (!stops.length) {reason='dialog-focus-stops-missing';continue;}
     const closes=stops.filter(n=>button(n) && (n.form?.method==='dialog' && n.type==='submit' || ['close','request-close'].includes(n.getAttribute('command')) && references(n,'commandfor',container)));
-    routes.push({container,opener,title,first:stops[0],last:stops.at(-1),close:closes.length===1 ? closes[0] : null,needsRole:generic});
+    routes.push({container,opener,title,expectedName,passiveTitle,first:stops[0],last:stops.at(-1),close:closes.length===1 ? closes[0] : null,needsRole:generic});
   }
   return routes.length===1 ? {route:routes[0]} : miss(routes.length ? 'dialog-container-ambiguous' : reason);
 }
@@ -294,7 +439,7 @@ function discover(doc,kind,hints) {
       const selector=selectorFor(doc,node);
       if (!selector) return null;
       const namingSource=['title','label','control'].includes(purpose);
-      const observedText=purpose==='label' && route.inferredLabelText ? route.inferredLabelText : namingSource && !node.matches('input,textarea,select,[contenteditable]')
+      const observedText=purpose==='title' ? route.expectedName : purpose==='label' && route.inferredLabelText ? route.inferredLabelText : namingSource && !node.matches('input,textarea,select,[contenteditable]')
         ? [...node.childNodes].filter(child=>child.nodeType===3).map(child=>child.nodeValue).join(' ').replace(/\s+/g,' ').trim() : '';
       row={selector,tag:node.localName,role:getRole(node),name:name(node).slice(0,MAX_VALUE),text:observedText.slice(0,MAX_VALUE),purposes:[]};
       nodeRows.set(node,row); map.set(selector,node); nodes.push(row);
@@ -320,7 +465,9 @@ function discover(doc,kind,hints) {
         if (!errorLinked(field,error)) findings.push(pair('error-description',task.field));
       }
     } else if (task) {
-      const {container,opener}=route;
+      const {container,opener,title}=route;
+      if (title===opener) add(opener,'opener-name');
+      else if (route.passiveTitle) add(title,'dialog-caption');
       if (!name(container)) findings.push(pair('dialog-name',task.container));
       if (shown(container) && doc.activeElement===opener) findings.push(pair('dialog-entry',task.container));
     }
@@ -417,6 +564,13 @@ function compile(doc,kind,operations,allowed,hints) {
     conflicts.add(claim);
   }
   function call(op,label) { calls.push(`${op.op}(${JSON.stringify(op.target)}, ${JSON.stringify(op.related)}, ${JSON.stringify(op.value)}) // ${label}`); }
+  function nameDialog(node,route) {
+    if (route.title===route.opener) {
+      // Do not reference outside the modal once its background becomes inert.
+      attr(node,'aria-labelledby',null);
+      attr(node,'aria-label',route.expectedName);
+    } else attr(node,'aria-labelledby',id(route.title));
+  }
   for (const operation of operations) {
     const {op,target,related,value}=operation;
     const node=bind(target), source=bind(related);
@@ -433,6 +587,15 @@ function compile(doc,kind,operations,allowed,hints) {
       case 'setAccessibleName': {
         const role=getRole(node);
         if (!['button','link','textbox','combobox','checkbox','radio','switch','dialog','alertdialog','searchbox','spinbutton','img'].includes(role)) deny();
+        if (node===route?.container) {
+          if ((source ? source!==route.title : value!==route.expectedName) || value!==null && value!==route.expectedName) deny();
+          bind(scan.public.task.title);
+          claim(target,'name');
+          nameDialog(node,route);
+          expectations.push(()=>name(node)===route.expectedName);
+          break;
+        }
+        if (node===route?.field && (!route.label || (source ? source!==route.label : value!==text(route.label)))) deny();
         const root=route?.container;
         const labelText=source && words(text(source));
         if (source===node || source && (!labelText || labelText.length>MAX_VALUE || !(shown(source) || source===route?.title && root?.contains(source)))) deny();
@@ -465,14 +628,14 @@ function compile(doc,kind,operations,allowed,hints) {
         if (route.close && !plainControl(route.close) && route.close.form?.method!=='dialog') deny();
         claim(target,'name');
         if (route.needsRole) attr(node,'role','dialog');
-        attr(node,'aria-labelledby',id(title));
+        nameDialog(node,route);
         if (shown(node)) {
           attr(node,'aria-modal','true');
           for (const sibling of backgroundNodes(node,doc)) attr(sibling,'inert','');
         }
         dialog=true;
         call(operation,'On activation, expose modal semantics, contain Tab and restore opener focus on dismissal');
-        expectations.push(()=>['dialog','alertdialog'].includes(getRole(node)) && name(node)===text(title) && !!text(title));
+        expectations.push(()=>['dialog','alertdialog'].includes(getRole(node)) && name(node)===route.expectedName);
         break;
       }
       case 'setExpanded': {
@@ -657,7 +820,7 @@ function installModal(doc,{scan},session) {
     }
     reveal(container);
     const first=modalStops(container)[0];
-    if (!shown(container) || !first || !shown(route.title)) {
+    if (!shown(container) || !first || !dialogSourceAvailable(route)) {
       if (native && container.open) container.close();
       restore();
       return;
@@ -798,13 +961,13 @@ function observeForm(doc,route,session) {
 }
 
 function observeModal(doc,route,session) {
-  const {container,opener,title,first,last,close}=route;
+  const {container,opener,expectedName,first,last,close}=route;
   const {proof}=session;
   const contained=()=>shown(container) && container.getAttribute('aria-modal')==='true' && container.contains(doc.activeElement) &&
     backgroundNodes(container,doc).every(node=>node.inert);
   observeKeys(doc,session.witness.signal,event=>{
     if (event.target===opener && !shown(container) && activate(event)) return ()=>{
-      proof.entry=contained() && focused(doc,first) && shown(title) && name(container)===text(title);
+      proof.entry=contained() && focused(doc,first) && dialogSourceAvailable(route) && name(container)===expectedName;
       proof.wrapForward=proof.wrapBackward=proof.returned=false;
     };
     if (!proof.entry || !contained()) return;
@@ -912,9 +1075,9 @@ export function checkRepair(doc,kind) {
     result.task={invalidKeyboard:proof.invalidKeyboard===true,invalidNotSubmitted:proof.invalidNotSubmitted===true,
       trustedCorrection:proof.trustedCorrection===true,validSubmit:proof.validSubmit===true};
   } else if (route?.container) {
-    const {container,title}=route;
+    const {container,expectedName}=route;
     target=before.task.container;
-    checkpoints['dialog-name']=!!text(title) && name(container)===text(title);
+    checkpoints['dialog-name']=!!expectedName && name(container)===expectedName;
     checkpoints['dialog-entry']=proof.entry===true;
     checkpoints['dialog-trap']=proof.wrapBackward===true && proof.wrapForward===true;
     checkpoints['dialog-return']=proof.returned===true;

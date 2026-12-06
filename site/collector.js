@@ -5,6 +5,7 @@ const BUTTONS = `${NATIVE_BUTTON},[role~="button"]`;
 const LINKS = 'a[href],area[href],[role~="link"]';
 const FIELDS = 'input:not([type="hidden" i]),select,textarea,[role~="textbox"],[role~="searchbox"],[role~="combobox"],[role~="listbox"],[role~="checkbox"],[role~="radio"],[role~="switch"],[role~="slider"],[role~="spinbutton"]';
 const DIALOGS = 'dialog,[role~="dialog"],[role~="alertdialog"]';
+const POPUP_WIDGETS = '[popover],[role~="menu"],[role~="listbox"]';
 const normalize = text => text?.replace(/\s+/g, ' ').trim() ?? '';
 const roleOf = element => getRole(element);
 const attr = (element, name) => element.getAttribute(`aria-${name}`);
@@ -326,20 +327,56 @@ function modalDialog(element) {
   return element.matches(':modal') || /^true$/i.test(attr(element,'modal') ?? '') || roleOf(element) === 'alertdialog';
 }
 
-function tabbable(node) {
-  return rendered(node) && enabled(node) && (node.tabIndex >= 0 ||
+function sequentialStop(node) {
+  return (node.tabIndex >= 0 ||
     (!node.hasAttribute('tabindex') && node.isContentEditable && !node.parentElement?.isContentEditable)) &&
     (!node.matches('summary') || node.parentElement?.querySelector(':scope > summary') === node);
 }
 
-function inferredDialog(element) {
-  // Position plus a newly shown focusable descendant makes an overlay candidate,
-  // not proof of modal intent. Don't reinterpret known popovers or menu widgets.
-  if (!element.childElementCount || element.matches(`html,body,${DIALOGS},[popover],[role~="menu"],[role~="listbox"],${CONTROL_TEXT}`) ||
-      element.closest(DIALOGS) || element.querySelector(DIALOGS) || !rendered(element) ||
+function tabbable(node) {
+  return sequentialStop(node) && rendered(node) && enabled(node);
+}
+
+function blocksViewport(element) {
+  const doc = element.ownerDocument;
+  const {clientWidth:width,clientHeight:height} = doc.documentElement;
+  const {left,right,top,bottom} = element.getBoundingClientRect();
+  // Sample inset corners to admit inset overlays but not anchored panels or
+  // viewport-sized wrappers that let pointer input reach the page underneath.
+  const x = width * 0.15, y = height * 0.15;
+  return width > 0 && height > 0 && left <= x && right >= width-x && top <= y && bottom >= height-y &&
+    [x,width-x].every(px => [y,height-y].every(py => element.contains(doc.elementFromPoint(px,py))));
+}
+
+function backgroundFocus(element, before) {
+  let suppressed = false;
+  for (const node of element.ownerDocument.querySelectorAll('body *')) {
+    if (!sequentialStop(node) || node.matches(':disabled') || element.contains(node) || !rendered(node)) continue;
+    if (!node.closest('[inert]')) return {available:true,suppressed:false};
+    if (!before || before.get(node)?.exposed) suppressed = true;
+  }
+  return {available:false,suppressed};
+}
+
+function inferredModal(element, before) {
+  // Placement and focusable content alone also describe ordinary popups. Require
+  // independent evidence of a blocking layer; an opener's hint is not a veto or proof.
+  if (!element.childElementCount || element.matches(`html,body,${CONTROL_TEXT}`) ||
+      element.closest(`${DIALOGS},${POPUP_WIDGETS}`) || element.querySelector(DIALOGS) || masked(element) || !rendered(element) ||
       !/^(?:fixed|absolute)$/.test(element.ownerDocument.defaultView.getComputedStyle(element).position)) return false;
-  return [...element.querySelectorAll('*')].some(node => tabbable(node) ||
+  const focusable = [...element.querySelectorAll('*')].filter(node => tabbable(node) ||
     (node.matches('[tabindex]') && /^[+-]?\d+$/.test(node.getAttribute('tabindex').trim()) && rendered(node) && enabled(node)));
+  if (!focusable.length) return false;
+  const pointerBlocked = blocksViewport(element);
+  // A nested popup plus a dismiss control is not enough to infer a modal.
+  const background = backgroundFocus(element,before);
+  if (pointerBlocked && focusable.some(node => !node.closest(POPUP_WIDGETS))) {
+    const nestedPopup = element.querySelector(POPUP_WIDGETS);
+    const hasSeparateHeading = [...element.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]')]
+      .some(node => !node.closest(POPUP_WIDGETS) && rendered(node) && !masked(node) && normalize(node.textContent));
+    if (!nestedPopup || !background.available || hasSeparateHeading) return true;
+  }
+  return !background.available && (pointerBlocked || background.suppressed);
 }
 
 function dialogTargets(element) {
@@ -362,14 +399,14 @@ function dialogTargets(element) {
 
 export function getDialogState(doc, selector) {
   const element = doc.querySelector(selector);
-  return element && (visibleDialog(element) || inferredDialog(element)) ? dialogTargets(element) : null;
+  return element && (visibleDialog(element) || inferredModal(element)) ? dialogTargets(element) : null;
 }
 
 function dialogFindings(doc, action, before, after, hasMutation) {
   const opened = [...doc.querySelectorAll(DIALOGS)].filter(node => visibleDialog(node) &&
     (!before.get(node)?.visible || (node.localName === 'dialog' && !before.get(node)?.open)));
   const positioned = hasMutation ? [...after].filter(([node,state]) => state.visible && !before.get(node)?.visible &&
-    inferredDialog(node)).map(([node]) => node) : [];
+    inferredModal(node,before)).map(([node]) => node) : [];
   const inferred = positioned.filter(node => !positioned.some(parent => parent !== node && parent.contains(node)));
   opened.push(...inferred);
   const findings = [];

@@ -89,7 +89,7 @@ async function call(page,kind,action,proposal,grounds){
   })]); } finally { clearTimeout(timer); }
 }
 
-async function keyboardRun({page,frame},kind,task,hints,repaired=false){
+async function keyboardRun({page,frame},kind,task,hints,repaired=false,observedField=null){
   const scan=()=>call(page,kind,'scan');
   const collect=()=>call(page,kind,'collect',null,{hints});
   const audit={initial:await scan()};
@@ -112,6 +112,9 @@ async function keyboardRun({page,frame},kind,task,hints,repaired=false){
     return {audit,probe,observation:observation??await collect()};
   };
   if(kind==='form'){
+    // Retain the pre-interaction node; a selector can be reassigned to a
+    // different control while appearing unchanged across snapshots.
+    const field=observedField && await frame.evaluateHandle(selector=>document.querySelector(selector),task.field);
     if(!(await reach(task.field))) return finish();
     const type=async value=>{
       if(typeof value!=='string') return;
@@ -140,7 +143,17 @@ async function keyboardRun({page,frame},kind,task,hints,repaired=false){
     probe.errorVisible=await visible(task.error);
     audit.active=await scan();
     observation=await collect();
-    if(await reach(task.field)){
+    if(field){
+      probe.sameField=await field.evaluate((node,selector)=>{
+        const matches=document.querySelectorAll(selector);
+        return !!node && matches.length===1 && matches[0]===node;
+      },observedField);
+      await field.dispose();
+      if(!probe.sameField) return finish();
+    }
+    // A baseline handler may change the field's path. A repaired run still
+    // drives only the field bound on the fresh pre-activation page.
+    if(await reach(repaired ? task.field : observation.task?.field ?? task.field)){
       await type(task.valid);
       if(await reach(task.submit)){
         await key('Enter');
@@ -237,7 +250,7 @@ async function prepareAttempt(lease,{kind,rows,hints}){
     }
     const initial=await call(baselinePage.page,kind,'collect',null,collectArgs);
     const {task}=initial;
-    let staticOnly=isGeneric;
+    let staticOnly=isGeneric, target=rows[0].target, nameGrounded=true;
     if(isGeneric){
       if(initial.reason) return unsupported(initial.reason);
       if(!initial.nodes.some(node=>node.selector===rows[0].target)) return unsupported('GENERIC_TARGET_UNGROUNDED');
@@ -245,24 +258,40 @@ async function prepareAttempt(lease,{kind,rows,hints}){
       baseline=await genericRun(baselinePage,grounds);
       if(!baseline.probes.every(probe=>probe.generic?.trusted===true)) return unsupported('GENERIC_BASELINE_NOT_REPRODUCED');
     } else {
-      if(!task||(kind==='form'?task.field:task.container)!==rows[0].target)
+      if(!task || kind!=='form' && task.container!==target)
         return unsupported(initial.reason??(kind==='form'?'FORM_TASK_UNGROUNDED':'MODAL_TASK_UNGROUNDED'));
+      if(kind==='form'){
+        target=task.field;
+        nameGrounded=initial.nodes.some(node=>node.purposes?.includes('label')&&(node.text||node.name));
+        if(!nameGrounded&&rows.every(row=>row.check==='field-name')) return unsupported('FORM_NAME_SOURCE_UNGROUNDED');
+      }
       gap=kind==='form'&&formGap(task);
       if(!gap){
-        baseline=await keyboardRun(baselinePage,kind,task,hints);
+        const observedField=kind==='form'&&hints.findings.some(row=>row.check!=='field-name'&&row.observed?.field===rows[0].target)
+          ? rows[0].target : null;
+        baseline=await keyboardRun(baselinePage,kind,task,hints,false,observedField);
+        if(observedField && !(baseline.probe.sameField && baseline.observation?.task?.field===observedField))
+          return unsupported('form-finding-target-invalid');
         if(kind==='form'&&!(baseline.probe.started&&baseline.probe.errorVisible)) gap='FORM_INVALID_ERROR_NOT_REPRODUCED';
         if(kind==='dialog'&&!baseline.probe.opened) return unsupported('MODAL_KEYBOARD_OPEN_NOT_REPRODUCED');
+        if(kind==='dialog'&&baseline.observation?.reason==='dialog-modal-not-established')
+          return unsupported('dialog-modal-not-established');
+        const caption=kind==='dialog'&&initial.nodes.find(node=>node.purposes?.includes('dialog-caption'));
+        if(caption && (baseline.observation?.task?.title!==task.title ||
+          !baseline.observation.nodes.some(node=>node.selector===caption.selector&&node.text===caption.text)))
+          return unsupported('dialog-title-not-reproduced');
       }
       if(gap){
         if(!rows.some(row=>row.check==='field-name')) return unsupported(gap);
-        if(!initial.nodes.some(node=>node.purposes?.includes('label')&&(node.text||node.name)))
-          return unsupported('FORM_NAME_SOURCE_UNGROUNDED');
+        if(!nameGrounded) return unsupported('FORM_NAME_SOURCE_UNGROUNDED');
+        if(target!==rows[0].target) return unsupported('FORM_NAME_BASELINE_NOT_REPRODUCED');
         staticOnly=true;
         baseline=await staticRun(baselinePage,kind);
         if(!baseline.audit.initial.some(row=>row.source==='collector'&&row.check==='field-name'&&row.target===task.field))
           return unsupported('FORM_NAME_BASELINE_NOT_REPRODUCED');
       }
-      const nodes=baseline.observation?.nodes?.length ? baseline.observation.nodes : initial.nodes;
+      // Proposals operate on a fresh page, never on its post-action layout.
+      const nodes=initial.nodes;
       grounds={nodes,task,hints};
       taskKey=JSON.stringify(kind==='form'?[kind,task.form,task.field,task.submit]:[kind,task.container,task.opener]);
     }
@@ -271,13 +300,15 @@ async function prepareAttempt(lease,{kind,rows,hints}){
     const selectors=new Set(nodes.keys());
     const findings=uniquePairs((isGeneric?rows:staticOnly?rows.filter(row=>row.check==='field-name'):
       [...hints.findings,...initial.findings,...(baseline.observation?.findings??[]),...rows])
-      .filter(row=>row.target===rows[0].target&&selectors.has(row.target)).map(pair));
+      .filter(row=>(row.target===target||row.target===rows[0].target)&&selectors.has(target)&&
+        (row.check!=='field-name'||nameGrounded)).map(row=>({check:row.check,target})));
     if(!findings.length) return unsupported('REPAIR_FINDING_TARGET_UNGROUNDED');
-    const grounded=rows.filter(row=>findings.some(finding=>id(row)===id(finding))).map(pair);
+    const grounded=rows.filter(row=>findings.some(finding=>row.check===finding.check)).map(pair);
+    if(!grounded.length) return unsupported('REPAIR_FINDING_TARGET_UNGROUNDED');
     // Raw observations and form samples are used only inside the local lease.
     const request={kind:kind==='dialog'?'modal':kind,evidence:{nodes:[...nodes.values()],findings},
       task:kind==='form'?{...task,valid:null,invalid:null}:task};
-    return {request,grounded,grounds,baseline,task,taskKey,gap,staticOnly,hints,kind};
+    return {request,grounded,grounds,baseline,task,taskKey,gap,staticOnly,hints,kind,target,nameGrounded};
   };
   let result;
   try { result=await collectBaseline(); }
@@ -296,11 +327,11 @@ async function prepareAttempt(lease,{kind,rows,hints}){
 const errorCode=error=>/\b((?:MODEL|REPAIR|BOUNDED|GENERIC_REPAIR)_[A-Z0-9_]+)\b/.exec(error?.message)?.[1];
 
 async function verifyAttempt(lease,prepared,provider,feedback){
-  const {kind,grounded,grounds,baseline,task,taskKey,gap,staticOnly,hints,request}=prepared;
+  const {kind,grounded,grounds,baseline,task,taskKey,gap,staticOnly,hints,request,target,nameGrounded}=prepared;
   const isGeneric=kind==='generic',providerResponses=[];
   let repairedPage,proposal,diff,repaired,attempted,final,finalAudit,newIssues,verificationReason;
   let stage='proposal',applied=false,rollbackCompleted=false;
-  const details=()=>({kind,grounded,eligible:true,stage,baseline,proposal,diff,repaired,attempted,taskKey,gap,
+  const details=()=>({kind,grounded,proofTarget:target,nameGrounded,eligible:true,stage,baseline,proposal,diff,repaired,attempted,taskKey,gap,
     newIssues,final,finalAudit,rollbackCompleted,verificationReason,providerResponses,...(feedback&&{feedback})});
   const rollback=async()=>{
     final=await call(repairedPage.page,kind,'rollback',null,grounds);
@@ -324,9 +355,8 @@ async function verifyAttempt(lease,prepared,provider,feedback){
       await keyboardRun(repairedPage,kind,task,hints,true);
     attempted=await call(repairedPage.page,kind,'check',isGeneric?{before:baseline.probes,after:repaired.probes}:null,grounds);
     newIssues=auditChanges(baseline.audit,repaired.audit);
-    const confirmed=new Set(grounded.map(id));
-    const verifiedPairs=uniquePairs((attempted.verifiedPairs??[]).filter(row=>confirmed.has(id(row))&&
-      (!nameOnly||row.check==='field-name')).map(pair));
+    const proven=new Set((attempted.verifiedPairs??[]).filter(row=>row.target===target).map(row=>row.check));
+    const verifiedPairs=grounded.filter(row=>proven.has(row.check)&&(!nameOnly||row.check==='field-name'));
     const taskRecovered=!staticOnly&&attempted.taskRecovered===true;
     const passed=isGeneric ? attempted.verified===true : nameOnly ? !attempted.newIssues?.length :
       attempted.verified===true&&taskRecovered;
@@ -361,7 +391,7 @@ function verificationFeedback(attempt){
   const reason=attempt.reason.replaceAll('-','_').toUpperCase();
   // The rollback voids all credit for the attempt; only its exact grounded pairs remain.
   return {reason:/^[A-Z][A-Z0-9_]{0,63}$/u.test(reason)?reason:'REPAIR_PROOF_INCOMPLETE',
-    remaining:attempt.grounded.slice(0,12).map(pair)};
+    remaining:attempt.grounded.slice(0,12).map(({check})=>({check,target:attempt.proofTarget}))};
 }
 
 export async function runRepair({browser,base,fixture,external=false,raw,recheck,agent,provider}){
@@ -410,9 +440,10 @@ export async function runRepair({browser,base,fixture,external=false,raw,recheck
     if(attempt.reason==='REPAIR_CLEANUP_FAILED')stopDispatch=true;
     for(const row of rows){
       const verified=attempt.verifiedPairs.some(result=>id(result)===id(row));
-      const unsupported=attempt.gap&&row.check!=='field-name';
+      const unsupported=attempt.gap&&row.check!=='field-name' ? attempt.gap :
+        attempt.nameGrounded===false&&row.check==='field-name' ? 'FORM_NAME_SOURCE_UNGROUNDED' : null;
       const state=verified?'verified':unsupported?'unsupported':attempt.verified?'not-verified':attempt.status;
-      const reason=verified?'REPAIR_VERIFIED':unsupported?attempt.gap:attempt.verified?'REPAIR_PAIR_NOT_VERIFIED':attempt.reason;
+      const reason=verified?'REPAIR_VERIFIED':unsupported??(attempt.verified?'REPAIR_PAIR_NOT_VERIFIED':attempt.reason);
       status(row,state,reason,{attempt:index,taskRecovered:verified?attempt.taskRecovered:false});
     }
   };

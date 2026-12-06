@@ -156,8 +156,6 @@ async function fresh(browser, origin, path, prepare, observe) {
     const call=(op,arg)=>bounded(page.evaluate(async ({op,arg})=>{
       const collector=await import('/collector.js');
       const doc=document.querySelector('iframe').contentDocument;
-      const visibleDialogs=()=>[...doc.querySelectorAll('dialog,[role~="dialog"],[role~="alertdialog"]')].filter(dialog=>
-        (dialog.localName!=='dialog' || dialog.open) && dialog.checkVisibility({checkVisibilityCSS:true}));
       switch (op) {
         case 'snapshot': return collector.snapshotFixture(doc);
         case 'targets': return collector.actionTargets(doc);
@@ -175,7 +173,7 @@ async function fresh(browser, origin, path, prepare, observe) {
             doc.addEventListener('submit',onSubmit,true);
             doc.addEventListener('invalid',onInvalid,true);
           }
-          window.__fixproofProbe={probe,dialogs:new Set(visibleDialogs()),release() {
+          window.__fixproofProbe={probe,release() {
             doc.removeEventListener('click',onClick,true);
             doc.removeEventListener('submit',onSubmit,true);
             doc.removeEventListener('invalid',onInvalid,true);
@@ -195,12 +193,8 @@ async function fresh(browser, origin, path, prepare, observe) {
         }
         case 'submission': return window.__fixproofProbe.submission();
         case 'end': {
-          const {probe,dialogs,release}=window.__fixproofProbe;
-          try {
-            const result=probe.end();
-            return Object.hasOwn(result,'openedDialog') ? result :
-              {...result,openedDialog:visibleDialogs().some(dialog=>!dialogs.has(dialog))};
-          }
+          const {probe,release}=window.__fixproofProbe;
+          try { return probe.end(); }
           finally { release(); delete window.__fixproofProbe; }
         }
         case 'abort': window.__fixproofProbe?.release(); window.__fixproofProbe?.probe.abort(); delete window.__fixproofProbe; break;
@@ -317,6 +311,7 @@ export async function runFixture(page,base,key,{fixture,prepare,requested=[],cor
       result=await call('end');
     } finally { if (!result) await call('abort').catch(()=>{}); }
     if (pointer) result.activationFinding=await call('compare',[pointer,result,target]);
+    // The collector distinguishes opened dialogs (axe) from modals (focus probes).
     if (!isolated && result.openedDialog) axe.push({state:'dialog-open',opener:target,activation,violations:(await call('snapshot')).axe});
     if (!isolated && result.dialog) {
       const dialog=await dialogObservations(state,result.dialog,target,activation!=='pointer');
